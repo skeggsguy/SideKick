@@ -1,6 +1,13 @@
 /* chat — split from style.css. Light default + dark tokens live in base.css. */
 
 /* ---- chat ---- */
+/* FEEL VALUES (BK-030 / D2; --cs-dur BK-055) — settled on the device, not here (decisions
+   2026-09-28). On the tab section, not #chat-log: the status row's open/close is OUTSIDE it. */
+#tab-chat {
+  --acc-dur: 200ms;                    /* accordion open/close + chevron */
+  --acc-ease: cubic-bezier(.2, 0, 0, 1);
+  --cs-dur: 350ms;                     /* the status row's settle (BK-055): slower, so it reads */
+}
 .chat-top { padding: 8px 14px 0; display: flex; gap: 6px; align-items: center; }
 #session-select, #chat-effort {
   background: var(--panel); color: var(--text); border: 1px solid var(--border);
@@ -22,9 +29,6 @@
   /* --slack: follow.js's bottom slack (BK-030) — held under the content so an animated
      close can't clamp an unpinned reader's view; 0 except right after such a close. */
   padding: 14px 14px calc(14px + var(--slack, 0px));
-  /* FEEL VALUES (BK-030 / D2) — settled on the device, not here (decisions 2026-09-28). */
-  --acc-dur: 200ms;                    /* accordion open/close + chevron */
-  --acc-ease: cubic-bezier(.2, 0, 0, 1);
   --skel-line-h: 6px;                  /* thinking skeleton: line thickness */
   --skel-gap: 6px;                     /*   space between its two lines */
   --skel-short: 62%;                   /*   second line's length */
@@ -48,20 +52,24 @@
   -webkit-tap-highlight-color: transparent;
 }
 #chat-jump[hidden] { display: none; }
-/* Live model-status row (status.js). IN FLOW between #chat-jump and the
-   composer: it reserves its own height (the log, flex:1, simply shrinks) and
-   vanishes at turn end. Every floating attempt covered transcript text —
-   #chat-jump gets away with zero-net margins only because it's a centered
-   one-liner over dead space; a wide left-aligned status never does.
+/* Live model-status row (status.js). IN FLOW between #chat-jump and the composer, its
+   space opening and closing WITH THE RUN (BK-055): the wrapper is the BK-030 grid
+   accordion at its own slower feel value (--cs-dur), so the transcript SETTLES into the
+   freed space instead of dropping (pre-BK-055: one 28 px frame). `hidden` = CLOSED —
+   the accordion clips it; display:none would break the animation. Every floating attempt
+   covered transcript text — #chat-jump gets away with zero-net margins only because
+   it's a centered one-liner over dead space; a wide left-aligned status never does.
    No background/border — it reads as part of the transcript, not a widget.
    pointer-events: none — a label, never a control. */
 #chat-status {
-  flex: none; display: flex; flex-wrap: wrap; align-items: baseline;
+  display: flex; flex-wrap: wrap; align-items: baseline;
   gap: 1px 6px; margin: 0 14px; padding: 2px 0 10px;
-  color: var(--dim); font-size: 12px; line-height: 1.35;
+  color: var(--dim); font-size: 12px; line-height: 16px;
   pointer-events: none;
 }
-#chat-status[hidden] { display: none; }
+/* The row's open/close is SLOWER than the toggles (Tom's feel call: a 28 px settle at
+   200 ms still reads as a drop). Reduced motion snaps it: --cs-dur 0s below. */
+.cs-acc { flex: none; --acc-dur: var(--cs-dur); }
 #chat-status.warn { color: var(--warn); }
 #chat-status.warn .cs-dot { background: var(--warn); }
 .cs-dot {
@@ -319,9 +327,9 @@
     -webkit-background-clip: initial; background-clip: initial;
     color: var(--accent);
   }
-  /* Static skeleton; accordions and the chevron snap (0s: no transition runs at all). */
+  /* Static skeleton; accordions, the chevron and the status row's settle snap (0s). */
   .think-skel > span { animation: none; background: color-mix(in srgb, var(--dim) 20%, transparent); }
-  #chat-log { --acc-dur: 0s; }
+  #tab-chat { --acc-dur: 0s; --cs-dur: 0s; }
 }
 
 #chat-input {

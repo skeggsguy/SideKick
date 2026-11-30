@@ -7,22 +7,27 @@ export const ui = {
   // Set by "Fire now" so the next run_start may auto-open its session.
   expecting: false,
   // THE recovery state (Step 7; was a TWO-flag pair that had to be armed and
-  // torn down in pairs — and drifted apart doing it): a chat run whose stream
-  // DIED but whose server-side run survived (PWA suspension kills the socket;
-  // the server detaches, never cancels). { id, seen } — id is the session to
-  // resync, seen flips on the first rerouted /api/events event (the status
-  // row's one-time "Catching up…"). One slot suffices — the button is in stop
-  // mode while a stream is live. BK-019: every verdict (run_done heal,
-  // visibility resume, detach watchdog) runs through runstate.js's
-  // resyncVerdict(), the ONE entry point: it GETS this state and CLEARS it
+  // torn down in pairs — and drifted apart doing it): [sessionId] = { id,
+  // seen } for each chat run whose stream DIED but whose server-side run
+  // survived (PWA suspension kills the socket; the server detaches, never
+  // cancels). id is the session to resync (= the key), seen flips on the
+  // first rerouted /api/events event (the status row's one-time "Catching
+  // up…"). A MAP since multi-chat-stop: several chats stream at once, so
+  // two dropped streams must recover independently (one slot let the second
+  // overwrite the first's recovery). BK-019: every verdict (run_done heal,
+  // visibility resume, per-session detach watchdog) runs through resync.js's
+  // resyncVerdict(), the ONE entry point: it GETS an entry and CLEARS it
   // (abandonRun); nothing else writes this field outside runstate.js.
-  resync: null,
-  // The session a Stop targets — the live stream's, updated on `session`.
-  // Composer state, NOT recovery: it exists while the stream is healthy.
-  // BK-019 D3: `detached` is the stream's for-good screen-latch (undefined ≡
-  // false); it rides this object so the latch dies with the turn, not in a
-  // submit closure.
-  liveTurn: null,
+  resync: {},
+  // This page's own chat streams, one TURN object per stream:
+  // { session, detached }. session = the run's session (null until a new
+  // chat's `session` frame names it); `detached` is the stream's for-good
+  // screen latch (BK-019 D3; undefined ≡ false) — it rides the turn so the
+  // latch dies with the turn. multi-chat-stop: an ARRAY (was the single
+  // `liveTurn` slot, which assumed one stream per page): each stream's ctx
+  // in app.js holds its own turn and the chat-SSE transitions take it. A turn
+  // claims its session's Stop (runclaims.js) — Composer state, NOT recovery.
+  liveTurns: [],
   // Per-session dedupe slots (replay.js arithmetic): [sessionId] =
   // { runId, water, painted: [[lo,hi],…] } — seq space is RUN-LOCAL, so the
   // watermark belongs to its run_id. runId null = PROVISIONAL (empty-tail
@@ -37,7 +42,12 @@ export const ui = {
   liveDone: {},
   // BK-027: [sessionId] = { gap } for a background (cron/watcher) run seen at
   // run_start and not yet at run_done — written ONLY by runstate.js (T28 sets,
-  // T29 = the delete in T17–T19). The page closes /api/events while hidden, so
+  // T29 = the delete in T17–T19). BK-057: the SCREEN's mark is also Stop's
+  // FOURTH claim (runclaims.js screenClaimed) — while it stands the
+  // composer on its chat reads Stop; the mark's own set/clear rules are
+  // unchanged (a missed run_done's stale mark frees Stop through the join's
+  // bg_live:null heal, T34→T31).
+  // The page closes /api/events while hidden, so
   // such a run's run_done can land unseen and freeze its chat; at resume
   // (T20) every mark gets `gap` (its live paint has a hole) and the SCREEN's
   // mark is a resume subject. Its verdict is T27's: /live knows no background
@@ -55,7 +65,7 @@ export const ui = {
   // none yet. Armed from the /messages live join (T31) or a rerouted run
   // event (T06); cleared by that run's terminal (stopped/error/run_done/the
   // T27 heal, T22) or by the screen leaving the session (T30). While armed
-  // the composer reads Stop and stopTarget() falls back to it; the observe
+  // the composer reads Stop and stopTarget() names it; the observe
   // watch in events.js polls T27 for it (an ATTACHED sender's run publishes
   // nothing on /api/events — one sink per event). Written ONLY by runstate.js.
   observed: null,

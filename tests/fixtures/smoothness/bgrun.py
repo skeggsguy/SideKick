@@ -38,12 +38,39 @@ JS = """async (scenario) => {
                        document.dispatchEvent(new Event('visibilitychange')); };
   const text = () => document.querySelector('#chat-log').innerText.replace(/\\s+/g, ' ').slice(-160);
   const d = (ev) => window.__sk.handleRunEvent(Object.assign({ session_id: sid }, ev)); // background events: no run_id, no seq
+  const dFor = (s, ev) => window.__sk.handleRunEvent(Object.assign({ session_id: s }, ev)); // BK-057: a second run's session
+  const mode = () => document.querySelector('#chat-send').dataset.mode || 'send';
   const fetches = () => M.calls.filter((c) => c === '/api/sessions/' + sid + '/messages').length;
   const waitFor = async (needle, ms) => { const t0 = performance.now();
     while (performance.now() - t0 < ms) { if (text().includes(needle)) return Math.round(performance.now() - t0); await sleep(25); }
     return null; };
+  if (scenario === 'D') {
+    // BK-057: the toast mount path. A scheduled run fires while the user is
+    // READING another chat — no auto-open, a tappable toast. Tapping it must
+    // land Stop on the run's chat; the join hook does not run here
+    // (openLiveSession fetches nothing), so the arming has to ride the mount.
+    M.store['bg-toast'] = { messages: [{ role: 'user', text: 'Toast job' }], title: 'Toast Job' };
+    document.dispatchEvent(new CustomEvent('open-session', { detail: other }));
+    await sleep(800);
+    out.mode_before = mode();
+    out.screen_before = ui.sessionId;
+    dFor('bg-toast', { type: 'run_start', title: 'Toast Job' });
+    await sleep(300);
+    out.toast = !!document.getElementById('run-toast');
+    out.mode_with_toast = mode();
+    // Test seam (fixtures arm ui directly): a mark that still owes its T34
+    // heal — the mount arm must not re-mark it into a clean {gap:false}.
+    if (ui.bgLive['bg-toast']) ui.bgLive['bg-toast'].gap = true;
+    document.getElementById('run-toast')?.click();
+    await sleep(500);
+    out.screen = ui.sessionId;
+    out.mode_after_tap = mode();
+    out.mark = (ui.bgLive || {})['bg-toast'] || null;
+    return out;
+  }
   ui.expecting = true;                       // the Schedules "Fire now" path
   d({ type: 'run_start', title: 'Weekly Digest Job' });
+  out.mode_auto_open = mode();               // BK-057: the auto-opened run's chat must read Stop
   await sleep(600);
   d({ type: 'thinking_delta', text: 'Checking the feeds…' });
   d({ type: 'tool_call', tool: 'web_search', args: { q: 'weekly digest' } });
@@ -78,7 +105,7 @@ JS = """async (scenario) => {
 
 
 def scenarios(b, port):
-    for sc in ("A", "B", "C"):
+    for sc in ("A", "B", "C", "D"):
         page, errs = common.boot(b, port, common.IPAD, None)
         o = page.evaluate(JS, sc); page.close()
         print(f"--- scenario {sc}:", json.dumps(o, ensure_ascii=False))
@@ -88,6 +115,8 @@ def scenarios(b, port):
             check("A: final answer on screen <= 2 s after visible, no chat switch",
                   o["final_ms"] is not None and o["final_ms"] <= 2000 and o["screen"] == "bg-prop", o["final_ms"])
             check("A: exactly ONE /messages fetch on resume", o["resume_fetches"] == 1, o["resume_fetches"])
+            check("A: the Fire-now auto-open arms Stop on the run's chat (BK-057: the mount path, not just the join)",
+                  o["mode_auto_open"] == "stop", o["mode_auto_open"])
         if sc == "B":
             check("B: the resume re-renders the still-running chat once", o["resume_fetches"] == 1, o["resume_fetches"])
             check("B: the mark stays past the resume (run not done), carrying the hole; live events still paint",
@@ -101,6 +130,15 @@ def scenarios(b, port):
             check("C: screen on another chat -> no fetch of the background run on resume",
                   o["resume_fetches"] == 0 and o["screen"] == "other-chat", [o["resume_fetches"], o["screen"]])
             check("C: the mark stays for that run (opened later, its run_done heals)", o["bg_mark"] == {"gap": True}, o["bg_mark"])
+        if sc == "D":
+            check("D: reading another chat, the firing run offers the toast and leaves the composer at Send (nothing of it on screen)",
+                  o["toast"] and o["mode_before"] == "send" and o["mode_with_toast"] == "send",
+                  [o["toast"], o["mode_before"], o["mode_with_toast"]])
+            check("D: tapping the toast arms Stop on the run's chat (BK-057: the toast MOUNT arms — openLiveSession fetches no join)",
+                  o["screen"] == "bg-toast" and o["mode_after_tap"] == "stop",
+                  [o["screen"], o["mode_after_tap"]])
+            check("D: the tap only reads the mark (no re-mark: a pending gap/T34 heal survives)",
+                  o["mark"] == {"gap": True}, o["mark"])
 
 
 def main(argv: list[str]) -> int:

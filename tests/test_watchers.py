@@ -349,6 +349,7 @@ async def test_watch_hit_runs_email_triage_supervised(db):
         sessions=SessionStore(db),
         agent_factory=factory,
         waiter=ApprovalWaiter(ApprovalStore(db)),
+        efforts={"chat": "high", "cron": "max", "watch": "medium"},
         on_run_complete=on_complete,
     )
     await orchestrator.handle(

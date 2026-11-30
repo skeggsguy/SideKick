@@ -4,21 +4,29 @@
    This is the "pin current behaviour so the Step 3/4 refactor is guarded"
    set: per-run watermark, painted-interval skipping, the gap suffix, the
    run-identity cold-join triggers, and markRunDone terminal stamping — the
-   resume-seq-dedupe / resume-run-identity rules (test_conventions) read off
-   replay.js's exported surface. The rules named in each check are the SAME
-   rules probe_live drives end-to-end; here they are driven per function,
-   no DOM, no fetch.
+   resume-seq-dedupe / resume-run-identity rules. Since BK-020 these checks ARE
+   the pin of that arithmetic: test_conventions' replay-side source pins were
+   retired into them, and what remains there is only the cross-module wiring
+   the tier cannot see (the tier imports modules singly). The rules named in
+   each check are the SAME rules probe_live drives end-to-end; here they are
+   driven per function, no DOM. The one exception is the /live-read section:
+   fetchLive runs over the tier's REAL http.server — its 404 arms use no fetch
+   fake (the mirror root 404s /api/… for real); its transport-down arm swaps
+   window.fetch for a single call and restores it (that section's note says
+   why).
 
-   A red line here means replay.js's arithmetic changed. If Step 3/4 moved
+   A red line here means replay.js's arithmetic changed. If a refactor moved
    the arithmetic (slot storage behind runstate's slotFor), fix the CALL, not
-   the expectation: the contract each line names is pinned by test_conventions'
-   resume source pins + probe_live, not by this file. */
+   the expectation: this file plus probe_live are the only places that execute
+   the contract each line names — the test_conventions pins that used to
+   duplicate it are gone, so deleting a check here deletes the pin. */
 
 import { ui } from "./state.js";
 import {
   clearLiveRun, markRunDone, isTerminalRun, alreadyPainted, markPainted,
   raiseWatermark, storedWatermark, isProvisionalSlot, batchRunId,
   slotBatchMismatch, joinReason, paintGapFill, flushBuffered, consumeLiveJoin,
+  fetchLive,
 } from "./replay.js";
 import { test, xtest, check, eq, slotOf } from "./runner.js";
 
@@ -316,6 +324,36 @@ test("terminal: a join payload from a run that ended DURING the fetch still attr
     seqsPainted(c), [3]);
 });
 
+// ── the /live read over REAL transport (BK-020 GAP-1: fetchLive's own rules
+//    were never executed — every fixture fakes it). No fetch fake for the
+//    404 arms: the tier's own http.server serves the mirror root, /api/…
+//    exists nowhere on it, so the 404 is the real answer an agentd predating
+//    the /live route gives on deploy-day skew. The transport-down arm swaps
+//    window.fetch for a rejecting one — the ONLY input replay.js's catch can
+//    be handed without owning the socket — and restores it before returning.
+//    That swap pins "dead transport ⇒ null", NOT the URL's ?since= suffix:
+//    every /api/… path 404s here whatever it carries, so no answer can
+//    discriminate the suffix. The since-bearing arm below therefore proves
+//    only that the sentinel is the STATUS, never whether a watermark rode the
+//    ask — the suffix itself stays unpinned by this tier. ───────────────────
+
+test("fetch: /live 404 answers the missing sentinel — a network null is the retry", async () => {
+  eq("fetch: a real 404 answers {missing:true} — the watchdog's STOP-probing signal, never a null to retry (an agentd this old never learns the route)",
+    await fetchLive(S), { missing: true });
+  eq("fetch: ... and WITH a since watermark too — the sentinel is the STATUS, never whether a watermark rode the ask",
+    await fetchLive(S, 5), { missing: true });
+  const realFetch = window.fetch;
+  window.fetch = () => Promise.reject(new TypeError("Failed to fetch"));
+  try {
+    eq("fetch: transport down ⇒ null — the caller keeps its state and asks again (missing here would stop the watchdog on a blip)",
+      await fetchLive(S), null);
+  } finally {
+    window.fetch = realFetch;
+  }
+  eq("fetch: real transport answers again after the downed arm (the swap left no residue)",
+    await fetchLive(S), { missing: true });
+});
+
 // ── join-then-flush interaction (reopen dedupe) ──────────────────────────────
 
 test("join: what the /messages join painted, the flush skips (one paint per seq)", () => {
@@ -351,7 +389,7 @@ test("tier: an awaited async test finishes before the results block is written",
 
 test("tier: the rAF admission rule is enforced, not prose", () => {
   // suite.html replaces requestAnimationFrame with a thrower (rAF callbacks
-  // never fire under --virtual-time-budget — gotchas). If that stub ever goes
+  // never fire under --virtual-time-budget). If that stub ever goes
   // away, an rAF-paced module would report a silent no-op PASS; this test reds
   // instead.
   let blocked = false;

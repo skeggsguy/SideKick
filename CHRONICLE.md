@@ -114,3 +114,54 @@ BK-001 rulings, now one line, and the closed BK-019 "stays open" note);
 architecture.md went from 9.3k to 7.5k. No junk flagged: the inbox was
 general-lesson heavy (11 of 27 entries were archive-only) but every entry was a real
 learning. Archived: all 27 inbox entries, verbatim; the inbox is empty.
+
+## Level 5 — Lanterns of the Ashen Gate — 2026-11-21
+
+Three weeks this level, and the biggest quest was making the machine's own work
+stoppable. A scheduled run — a calendar job the agent runs by itself — could
+previously be stopped only from a shell or by restarting the daemon; the silence
+hit Tom one early morning. BK-057's party run fixed it: the phone's Stop button
+now appears while a scheduled job runs and really stops it (the row reads
+cancelled, nothing is stranded), it names the run ON SCREEN when two runs are
+live at once, and it heals cleanly from a stale mark. Five build steps, each
+reviewed by the cleric with no hand-backs, deployed to the live daemon and
+proved by a before/after probe (6 red rows → 70 green).
+
+The rest of the level was the code-block era: a Copy button on every fenced
+block (BK-056, proven in Xcode's iOS simulator on real WebKit), upload chips
+that survive a bad link without taking the user hostage (BK-052 — Chrome
+silently re-sends a failed POST ~5× before the app even hears about it, so the
+abort budget is 150 s per attempt), the weather job's timeouts (BK-053), the
+browser proxy's file-descriptor ceiling (BK-054), an animated writing row
+(BK-055), and approvals that grant the next BLOCK of egress budget (BK-058) —
+with card copy deriving from what was decided at park time, because
+`gate_detail` is the only channel from engine to card.
+
+What the player learned: a scheduled run IS user-stoppable — the plan's own
+alternative (declare them not) was weighed and rejected; the Stop button must
+name the run the user can see, not the one the chain would pick; a stale
+remembered fact outranks any documented rule, so supersede it before trusting a
+doc channel; a guard that must TEACH the model has to live where the tool result
+is written — a proxy gate only enforces; and never quote a test tier's floor as
+its pass count, or an offline suite's green as proof a browser probe ran.
+
+Conquered traps, from the learnings: probe servers that hand-mirror the daemon's
+wiring (a fix measured 202 in unit tests while the probe still 404'd until the
+mirror caught up); screenshots eaten by nested scrollers and closed folds;
+`grep MUTATION` that can never fail because a committed comment holds the word;
+a "waiting -216930s" log line that is arithmetic, not a symptom; and a deferred
+Stop that unwinds by cancelling itself, so a user-stopped run never trips the
+failure printer.
+
+Notes: junk flagged — one entry ("gotchas.md is at 7,996/8,000") is session
+narration about the rest's own machinery and should not have been logged
+(archived regardless). Nothing pruned: every trap checked is still true. This
+rest drained the inbox (30 entries), moved 11 gotchas into the code they concern
+(6 to comments/failure messages, 5 general lessons to the archive only) while
+adding 10 new no-code-owned traps — gotchas.md ends at 7,894/8,000 — compacted
+30 decision entries to their claims (full text kept in the archive), and added
+two architecture notes (egress guard placement; the gate_detail channel). 17
+source files touched, comments and docstrings only; the suite went red once
+during the rest (a comment pushed follow.js over its 420-line cap) and was
+fixed by folding the comment into existing lines — 1690 passed before and
+after. Archived: all 30 inbox entries, verbatim; the inbox is empty.

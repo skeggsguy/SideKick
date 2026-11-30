@@ -2,7 +2,7 @@
    used to read "Working…" for everything between thinking and a tool's
    result; now each phase says what is happening. DOM-free. */
 
-import { labelFor, toolPhase, preparePhase, approvalOverlay, APPROVAL } from "./labels.js";
+import { labelFor, toolPhase, preparePhase, approvalOverlay, refusalLabel, APPROVAL } from "./labels.js";
 import { test, eq, check } from "./runner.js";
 
 test("labels: thinking_done → Deciding next step… (no 'Working…')", () => {
@@ -44,6 +44,15 @@ test("labels: no event maps to the old catch-all", () => {
   const words = types.map((type) => (labelFor({ type, tool: "x" }) || {}).label);
   check("labels.no_working", !words.includes("Working…"), words.join(" / "));
   eq("labels.approval", APPROVAL, "Waiting for your approval…");
+});
+
+test("labels: a refused Stop names what is really happening (2026-11-21)", () => {
+  // The netStop catch used to swallow the server's 409/404 (a dead-looking
+  // button, 2026-11-20): the press now says which of the three it was.
+  eq("refusal.409", refusalLabel("409 already finishing"), "Finishing up…");
+  eq("refusal.404", refusalLabel("404 no live run on this chat"), "Nothing to stop");
+  eq("refusal.other", refusalLabel("TypeError: Load failed"), "Couldn't stop");
+  eq("refusal.empty", refusalLabel(undefined), "Couldn't stop");
 });
 
 test("labels: the approval overlay covers, holds, then restores (G1)", () => {

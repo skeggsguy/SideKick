@@ -82,8 +82,8 @@ export async function runCompaction({ check, sleep }) {
   resetTranscript();
   statusStop();
   ui.sessionId = SID;
-  ui.resync = null;
-  ui.liveTurn = null;
+  ui.resync = {};
+  ui.liveTurns = [];
   addUserMsg("PROBE_CP earlier question");
   dispatchStream({ type: "delta", text: "PROBE_CP earlier answer" });
   finalizeAgentBubble(); // rAF is dead headless — the earlier turn is history
@@ -165,7 +165,7 @@ export async function runCompaction({ check, sleep }) {
   resetTranscript();
   statusStop();
   ui.sessionId = SIDG;
-  ui.resync = null;
+  ui.resync = {};
   window.__mock.sessions = [{ id: SIDG, title: "Cp gap run", channel: "web", active: true }];
   const lr = {
     sid: SIDG, runId: "probe-run-cpg", active: true, persistedSeq: 0, lastSeq: 0,
@@ -183,7 +183,7 @@ export async function runCompaction({ check, sleep }) {
   addUserMsg("PROBE_CP gap question");
   deliver(SIDG, emit(lr, { type: "delta", text: "CPG head" })); // seq 1, live, painted
   finalizeAgentBubble();
-  ui.resync = { id: SIDG, seen: false }; // the socket died with the suspension
+  ui.resync = { [SIDG]: { id: SIDG, seen: false } }; // the socket died with the suspension
   suspend();
   emit(lr, { type: "compaction_start" }); // seq 2 — ring only
   const cp3 = emit(lr, { type: "compaction", checkpoint_id: "cp-probe-gap", anchor_idx: 9 }); // seq 3
@@ -220,7 +220,7 @@ export async function runCompaction({ check, sleep }) {
   resetTranscript();
   statusStop();
   ui.sessionId = SIDJ;
-  ui.resync = null;
+  ui.resync = {};
   window.__mock.sessions = [{ id: SIDJ, title: "Cp join run", channel: "web", active: true }];
   const lrj = {
     sid: SIDJ, runId: "probe-run-cpj", active: true, persistedSeq: 1, lastSeq: 0,
@@ -274,7 +274,7 @@ export async function runCompaction({ check, sleep }) {
   resetTranscript();
   statusStop();
   ui.sessionId = SIDR;
-  ui.resync = null;
+  ui.resync = {};
   window.__mock.liveRun = {
     sid: SIDR, runId: "probe-run-r1", active: false, persistedSeq: 0, lastSeq: 0,
     events: [], messagesMid: [], messagesFull: reloadRows(3),
@@ -412,7 +412,7 @@ export async function runCompaction({ check, sleep }) {
   resetTranscript();
   statusStop();
   ui.sessionId = null;
-  ui.resync = null;
+  ui.resync = {};
   window.__mock.liveRun = null;
   window.__mock.sessions = [];
   delete document.visibilityState; // back to the engine's own answer (visible)

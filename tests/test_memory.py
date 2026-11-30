@@ -6,6 +6,7 @@ Vector tests skip when the sqlite-vec extension can't load in this Python.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sqlite3
 from typing import Any, Optional
@@ -18,6 +19,7 @@ from harness.core.registry import ToolRegistry
 from harness.core.session import Session
 from harness.core.types import LLMResponse, Message, ToolCall, Usage
 from harness.memory import MemoryExtractor, MemoryStore, memory_block
+from harness.memory import extraction
 from harness.memory.store import CATEGORIES
 from harness.providers.base import LLMProvider, OnTextDelta
 from harness.tools.base import Tool
@@ -782,9 +784,8 @@ async def test_guided_extraction_stores_payload_and_uses_short_prompt(db):
 async def test_guided_failure_traces_error_never_silence(db):
     store = MemoryStore(db)
     runs, run_id = await _run_for_trace(db)
-    await MemoryExtractor(GuidedStub(fail=True), store, runs).extract(
-        run_id, "a", "b"
-    )
+    stub = GuidedStub(fail=True)
+    await MemoryExtractor(stub, store, runs).extract(run_id, "a", "b")
     cur = await db.conn.execute(
         "SELECT kind, data_json FROM run_events WHERE run_id = ?", (run_id,)
     )
@@ -792,6 +793,92 @@ async def test_guided_failure_traces_error_never_silence(db):
     assert [r["kind"] for r in rows] == ["memory_extraction_error"]
     assert "model unavailable" in rows[0]["data_json"]
     assert await store.list_facts() == []
+    # Only a context overflow earns the smaller retry — any other failure is
+    # traced after ONE call (the 2026-11-21 retry contract).
+    assert len(stub.calls) == 1
+
+
+def test_extraction_cap_and_timeout_are_the_decided_values():
+    """Decision 2026-11-24: ONE shared 40k-char per-side cap, sized for the
+    server's 50k-token utility lane (~120k chars ≈ 30k tokens worst case),
+    and a 120 s bound — a ~30k-token prefill plus lane queueing can exceed
+    30 s; extraction is off the critical path, so nobody waits on it."""
+    assert extraction.TRANSCRIPT_CHARS == 40_000
+    assert extraction.EXTRACTION_TIMEOUT_S == 120
+
+
+async def test_context_overflow_retries_with_a_halved_transcript(db):
+    """The 2026-11-20 failure shape: the model's OWN context window says no
+    ("…exceeded the model's context size") although the token pre-check
+    passed — one retry with a halved transcript, then the trace."""
+    store = MemoryStore(db)
+
+    class OverflowOnce(GuidedStub):
+        async def extract(self, instruction: str, text: str) -> dict | None:
+            self.calls.append((instruction, text))
+            if len(self.calls) == 1:
+                self.last_error = (
+                    "GenerationError: Error FoundationModels.LanguageModelError:0"
+                    " - The session's transcript exceeded the model's context size."
+                )
+                return None
+            self.last_error = None
+            return self.payload
+
+    stub = OverflowOnce(
+        payload={
+            "facts": [
+                {
+                    "content": "Tom prefers tea",
+                    "category": "preference",
+                    "source": "user",
+                    "horizon": "lasting",
+                    "supersedes": None,
+                }
+            ],
+            "episode": None,
+        }
+    )
+    # Each side must EXCEED the cap, or the halving is invisible.
+    cap = extraction.TRANSCRIPT_CHARS
+    await MemoryExtractor(stub, store).extract(None, "x" * (cap + 5000), "y" * (cap + 5000))
+    assert [f.content for f in await store.list_facts()] == ["Tom prefers tea"]
+    assert len(stub.calls) == 2
+    assert stub.calls[1][1] != stub.calls[0][1]
+    assert len(stub.calls[1][1]) < len(stub.calls[0][1]), (
+        "the overflow retry must send a SMALLER transcript — halved per side "
+        "(TRANSCRIPT_CHARS // 2), not the same payload twice"
+    )
+    first, retry = stub.calls[0][1], stub.calls[1][1]
+    assert (first.count("x"), first.count("y")) == (cap, cap)
+    assert (retry.count("x"), retry.count("y")) == (cap // 2, cap // 2)
+
+
+async def test_extraction_timeout_traces_and_never_raises(db, monkeypatch):
+    """Extraction is best-effort background work and now BOUNDED
+    (EXTRACTION_TIMEOUT_S): the 2026-11-20 runaway utility call sat
+    2 min 16 s in the run's tail before failing. A timeout traces
+    `memory_extraction_error` and returns — it never raises."""
+    store = MemoryStore(db)
+    runs, run_id = await _run_for_trace(db)
+    monkeypatch.setattr(extraction, "EXTRACTION_TIMEOUT_S", 0.01)
+
+    class SlowStub(GuidedStub):
+        async def extract(self, instruction: str, text: str) -> dict | None:
+            self.calls.append((instruction, text))
+            await asyncio.sleep(0.5)
+            return self.payload
+
+    stub = SlowStub(payload={"facts": [], "episode": None})
+    await MemoryExtractor(stub, store, runs).extract(run_id, "a", "b")
+    cur = await db.conn.execute(
+        "SELECT kind, data_json FROM run_events WHERE run_id = ?", (run_id,)
+    )
+    rows = await cur.fetchall()
+    assert [r["kind"] for r in rows] == ["memory_extraction_error"]
+    assert "timed out" in rows[0]["data_json"]
+    assert await store.list_facts() == []
+    assert len(stub.calls) == 1  # a timeout is not a retryable overflow
 
 
 async def test_copied_back_existing_fact_is_dropped_and_counted(db):
@@ -918,9 +1005,13 @@ async def test_extractor_receives_pre_injection_input(db):
         async def extract(self, run_id, user_input, reply):
             received.append(user_input)
 
+        def schedule(self, run_id, user_input, reply):
+            return asyncio.create_task(self.extract(run_id, user_input, reply))
+
     provider = ScriptedProvider([LLMResponse(text="ok")])
     agent = _agent_for(provider, store, memory_extractor=SpyExtractor())
     await agent.run_turn(Session(), "what's due for the report?")
+    await asyncio.sleep(0)  # extraction is background work (schedule())
 
     # Injection happened (first turn, matching fact) ...
     assert "<memory>" in provider.sent[0][0].text
@@ -1329,3 +1420,219 @@ async def test_extractor_only_built_for_interactive_runs(db, monkeypatch):
         assert agent.memory_extractor is None, autonomy
         # The gated path stays: `remember` is still registered for the model.
         assert agent.registry.get("remember") is not None
+
+
+# -- scope gate, always-on visibility, overflow, similar char budget ----------
+
+
+async def test_extraction_scope_gate_demotes_topic_and_missing_always_on(db):
+    """Topic-scoped (or unscoped) facts tagged profile/preference are
+    automatically demoted to recall-only (procedure/project) instead of
+    entering every future session's <user_profile>."""
+    store = MemoryStore(db)
+    runs, run_id = await _run_for_trace(db)
+    stub = GuidedStub(
+        payload={
+            "facts": [
+                {
+                    "content": "Tom writes in Australian English",
+                    "category": "preference",
+                    "source": "user",
+                    "horizon": "lasting",
+                    "scope": "global",
+                    "supersedes": None,
+                },
+                {
+                    "content": "Tom lives in Springfield",
+                    "category": "profile",
+                    "source": "user",
+                    "horizon": "lasting",
+                    "scope": "global",
+                    "supersedes": None,
+                },
+                {
+                    "content": "Use subscript Chicago citations for uni homework",
+                    "category": "preference",
+                    "source": "user",
+                    "horizon": "months",
+                    "scope": "topic",
+                    "supersedes": None,
+                },
+                {
+                    "content": "Tom is evaluating a dual-GPU Linux box",
+                    "category": "profile",
+                    "source": "user",
+                    "horizon": "months",
+                    "scope": "topic",
+                    "supersedes": None,
+                },
+                {
+                    "content": "Avoid Despacito in Spanish song clash",
+                    "category": "preference",
+                    "source": "user",
+                    "horizon": "months",
+                    "scope": None,
+                    "supersedes": None,
+                },
+                {
+                    "content": "Tom's sidekick repo uses uv",
+                    "category": "project",
+                    "source": "user",
+                    "horizon": "months",
+                    "scope": "topic",
+                    "supersedes": None,
+                },
+            ],
+            "episode": None,
+        }
+    )
+    await MemoryExtractor(stub, store, runs).extract(run_id, "a", "b")
+
+    by_content = {f.content: f.category for f in await store.list_facts()}
+    assert by_content["Tom writes in Australian English"] == "preference"
+    assert by_content["Tom lives in Springfield"] == "profile"
+    assert by_content["Use subscript Chicago citations for uni homework"] == "procedure"
+    assert by_content["Tom is evaluating a dual-GPU Linux box"] == "project"
+    assert by_content["Avoid Despacito in Spanish song clash"] == "procedure"
+    assert by_content["Tom's sidekick repo uses uv"] == "project"
+
+    data = json.loads(await _extraction_trace(db, run_id))
+    assert data["facts_stored"] == 6
+    assert data["facts_demoted_topic"] == 3
+
+
+async def test_extraction_existing_memory_always_includes_old_always_on(db):
+    """<existing_memory> shows ALL active profile/preference facts regardless
+    of age alongside the last 7 days of other facts, deduplicated by id."""
+    from datetime import datetime, timedelta, timezone
+
+    store = MemoryStore(db)
+    old_pref, _ = await store.add_fact("Tom prefers Australian English", "preference")
+    old_proj, _ = await store.add_fact("Tom old project", "project")
+    new_pref, _ = await store.add_fact("Tom wants clickable links", "preference")
+    new_proj, _ = await store.add_fact("Tom recent project", "project")
+
+    old_ts = (datetime.now(timezone.utc) - timedelta(days=30)).isoformat()
+    await db.conn.execute(
+        "UPDATE facts SET updated_at = ? WHERE id IN (?, ?)",
+        (old_ts, old_pref, old_proj),
+    )
+    await db.conn.commit()
+
+    stub = GuidedStub(payload={"facts": [], "episode": None})
+    await MemoryExtractor(stub, store).extract(None, "hi", "hello")
+    sent = stub.calls[0][1]
+    assert f"[{old_pref}] (preference) Tom prefers Australian English" in sent
+    assert f"[{new_pref}] (preference) Tom wants clickable links" in sent
+    assert f"[{new_proj}] (project) Tom recent project" in sent
+    assert f"[{old_proj}]" not in sent
+    # A recent preference appears once, never duplicated.
+    assert sent.count(f"[{new_pref}]") == 1
+
+
+async def test_select_always_on_reports_overflow_and_protects_core(db):
+    """Verified core facts (confidence 1.0) are never evicted by newer 0.8
+    extractions, and overflow past 2400 chars or 20 facts is counted and
+    traced in memory_injected."""
+    from harness.memory.retrieval import (
+        ALWAYS_ON_CHAR_BUDGET,
+        ALWAYS_ON_MAX_FACTS,
+        select_always_on,
+    )
+    from harness.store.runs import RunStore
+    from harness.store.sessions import SessionStore
+
+    store = MemoryStore(db)
+    core_id, _ = await store.add_fact(
+        "Tom writes in Australian English", "preference", confidence=1.0
+    )
+    # Flood with newer 0.8 facts exceeding 2400 chars.
+    for i in range(15):
+        await store.add_fact(f"Recent rule {i}: " + "a" * 200, "preference", confidence=0.8)
+
+    selected, overflow = await select_always_on(store)
+    assert selected[0].id == core_id
+    assert sum(len(f.content) for f in selected) <= ALWAYS_ON_CHAR_BUDGET
+    assert overflow == 16 - len(selected) > 0
+
+    # End-to-end trace records profile_overflow.
+    sessions, runs = SessionStore(db), RunStore(db)
+    session = await Session.create(sessions, channel="cli")
+    agent = _agent_for(ScriptedProvider([LLMResponse(text="ok")]), store, run_store=runs)
+    await agent.run_turn(session, "hi")
+    cur = await db.conn.execute(
+        "SELECT data_json FROM run_events WHERE kind = 'memory_injected'"
+    )
+    payload = json.loads((await cur.fetchone())["data_json"])
+    assert payload["profile_overflow"] == overflow
+
+    # Fact-count cap (> 20 short facts) also reports overflow.
+    store2 = MemoryStore(db)
+    await db.conn.execute("DELETE FROM facts")
+    await db.conn.commit()
+    for i in range(ALWAYS_ON_MAX_FACTS + 3):
+        await store2.add_fact(f"Short core {i}", "profile", confidence=1.0)
+    selected2, overflow2 = await select_always_on(store2)
+    assert len(selected2) == ALWAYS_ON_MAX_FACTS
+    assert overflow2 == 3
+
+
+async def test_similar_block_respects_char_budget_and_keeps_top_match(db):
+    """Turn-1 <memory> bounds stacked similar facts to SIMILAR_CHAR_BUDGET
+    while always keeping the #1 match even if it alone exceeds the budget."""
+    from harness.memory.retrieval import SIMILAR_CHAR_BUDGET
+
+    store = MemoryStore(db)
+    # 4 matchable facts of 1200 chars each → at most 2 fit in 3000 chars.
+    for i in range(4):
+        await store.add_fact(f"widget plan {i} " + "w" * 1185, "project")
+
+    block = await memory_block(store, "widget plan", set(), 0)
+    assert block is not None
+    lines = [ln for ln in block.splitlines() if ln.startswith("- [")]
+    assert len(lines) == 2
+    assert sum(len(ln) for ln in lines) < SIMILAR_CHAR_BUDGET + 200
+
+    # Single #1 match larger than SIMILAR_CHAR_BUDGET still surfaces.
+    await db.conn.execute("DELETE FROM facts")
+    await db.conn.commit()
+    await store.add_fact("zebra dossier " + "z" * (SIMILAR_CHAR_BUDGET + 500), "project")
+    big_block = await memory_block(store, "zebra dossier", set(), 0)
+    assert big_block is not None and "zebra dossier" in big_block
+
+
+async def test_remember_tool_core_flag_and_recall_overflow_warning(db):
+    store = MemoryStore(db)
+    remember, recall, _forget = memory_tools(store)
+
+    await remember.run(
+        {"content": "Tom writes in Australian English", "category": "preference", "core": True}
+    )
+    await remember.run(
+        {"content": "Tom builds sidekick", "category": "project", "core": True}
+    )
+    by_cat = {f.category: f for f in await store.list_facts()}
+    assert by_cat["preference"].confidence == 1.0
+    assert by_cat["project"].confidence == 0.8  # core ignored for recall-only
+
+    # No warning when under budget.
+    clean_out = await recall.run({})
+    assert "conf 1.00" in clean_out
+    assert "WARNING: always-on" not in clean_out
+
+    # Overflow triggers warning on page 1.
+    for i in range(15):
+        await store.add_fact(f"Overflow pref {i}: " + "p" * 200, "preference")
+    warn_out = await recall.run({})
+    assert "WARNING: always-on profile/preference overflow" in warn_out
+
+
+def test_hygiene_playbook_covers_budget_core_and_length():
+    from pathlib import Path
+
+    import harness.playbooks as playbooks
+
+    text = (Path(playbooks.__file__).parent / "memory_hygiene.md").read_text()
+    assert "2400" in text
+    assert "core=true" in text
+    assert "500 chars" in text

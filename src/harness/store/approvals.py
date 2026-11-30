@@ -11,16 +11,10 @@ import json
 import uuid
 from dataclasses import dataclass
 
-from ..core.policy import (
-    ALWAYS_ASK_TOOLS,
-    GATE_EGRESS_BUDGET,
-    GATE_INTERNAL_PROBE,
-    GATE_NEW_DESTINATION,
-    GATE_ORIGIN_CHANGE,
-    GATE_REF_RESOLVE,
-    GATE_SECRET_READ,
-)
+from .approval_copy import gate_view, why_gated
 from .db import Database, utcnow
+
+__all__ = ["Approval", "ApprovalStore", "derive_source", "why_gated"]
 
 
 @dataclass
@@ -44,6 +38,9 @@ class Approval:
     #: secret_read | internal_probe | egress_budget | new_destination).
     #: NULL for classification-gated rows and pre-migration rows.
     gate_kind: str | None = None
+    #: The gate's specifics as written by policy (hosts, counts — key shapes
+    #: in store/approval_copy.py). NULL wherever gate_kind is, and on taints.
+    gate_detail: dict | None = None
     #: Derived at read time from runs.trigger (+ the cron trigger row when it
     #: still exists) — never persisted. chat | scheduled | watch | delegate |
     #: unknown, plus the human label and the "why did this park" explanation
@@ -51,6 +48,11 @@ class Approval:
     source_kind: str | None = None
     source_label: str | None = None
     why_gated: str | None = None
+    #: Derived from gate_kind + gate_detail (approval_copy.gate_view) — never
+    #: persisted: a plain-English card title and the rows naming the gate's
+    #: specifics. None when the gate has nothing specific to say.
+    gate_title: str | None = None
+    gate_fields: dict | None = None
 
 
 def derive_source(
@@ -99,85 +101,13 @@ def derive_source(
     return "unknown", f"Run trigger: {run_trigger}", "supervised"
 
 
-def why_gated(
-    classification: str | None,
-    autonomy: str,
-    tool: str | None = None,
-    gate_kind: str | None = None,
-) -> str:
-    """Human explanation of why this call parked an approval instead of
-    auto-running. A READ_ONLY approval row can only come from an egress gate
-    (the sole approver path for READ_ONLY in core/policy.py — everything else
-    read-only auto-runs); WHICH gate is the persisted gate_kind. The rest
-    follows from tool + classification + the run's effective autonomy."""
-    if tool in ALWAYS_ASK_TOOLS:
-        return (
-            "Schedule changes always ask — Sidekick is editing its own future "
-            "jobs (and their permissions), so you review every one. They're "
-            "never blocked outright, so a job can propose rescheduling itself."
-        )
-    # Delegation-envelope boundaries arrive on OUTWARD (click/type) and
-    # READ_ONLY (snapshot) rows alike, so the gate_kind checks come BEFORE the
-    # classification copy — the boundary is why the call parked, not the class.
-    if gate_kind == GATE_ORIGIN_CHANGE:
-        return (
-            "The browser task you approved was scoped to one site; the page is "
-            "now on a different one, so continuing needs your OK."
-        )
-    if gate_kind == GATE_REF_RESOLVE:
-        return (
-            "Sidekick wants to fill one of your saved contact details "
-            "(email/phone) on this site for the first time. The value is "
-            "inserted mechanically and never shown to the model."
-        )
-    if classification == "READ_ONLY":
-        if gate_kind == GATE_SECRET_READ:
-            return (
-                "Sidekick read a secret-shaped file earlier this turn, so "
-                "outbound web requests are paused for your OK "
-                "(anti-exfiltration guard)."
-            )
-        if gate_kind == GATE_INTERNAL_PROBE:
-            return (
-                "Sidekick tried to reach a private/internal network address "
-                "earlier this turn, so outbound web requests are paused for "
-                "your OK (anti-exfiltration guard)."
-            )
-        if gate_kind == GATE_EGRESS_BUDGET:
-            return (
-                "This run hit the per-turn limit on outbound web calls, so "
-                "each further request needs your OK (a volume guard — long "
-                "research runs can legitimately hit it)."
-            )
-        if gate_kind == GATE_NEW_DESTINATION:
-            return (
-                "This site wasn't named by you and wasn't surfaced by a "
-                "search this session, so the first visit needs your OK "
-                "(anti-exfiltration guard)."
-            )
-        # Pre-migration rows have no gate_kind — say only what is known.
-        return "An outbound-request guard paused this call for your OK."
-    if classification == "OUTWARD":
-        return (
-            "This leaves your accounts and can't be undone by Sidekick. Sends "
-            "always need your OK and can never be made automatic."
-        )
-    if classification == "DESTRUCTIVE":
-        return "This permanently removes something. It always asks, and never runs unattended."
-    if classification == "MUTATING_LOCAL":
-        if autonomy == "interactive":
-            return "This changes something in your account and isn't on your always-allow list."
-        if autonomy == "autonomous":
-            return (
-                "This tool isn't on your always-allow list, so even this "
-                "autonomous job pauses it for your review."
-            )
-        return (
-            "Unattended runs pause every change for your review — even "
-            "'always allowed' tools — because whatever triggered the run "
-            "(an email, a schedule) could be attacker-influenced."
-        )
-    return ""  # NULL / unknown classification (pre-migration rows): omit the line
+def _load_detail(raw: str | None) -> dict | None:
+    """gate_detail column → dict. Policy writes it, so a non-object value
+    means a hand-edited or corrupt row: degrade to the generic copy."""
+    if not raw:
+        return None
+    value = json.loads(raw)
+    return value if isinstance(value, dict) else None
 
 
 def _row_to_approval(row) -> Approval:
@@ -194,7 +124,9 @@ def _row_to_approval(row) -> Approval:
         session_id=row["session_id"] if "session_id" in keys else None,
         predicted_p=row["predicted_p"] if "predicted_p" in keys else None,
         gate_kind=row["gate_kind"] if "gate_kind" in keys else None,
+        gate_detail=_load_detail(row["gate_detail"]) if "gate_detail" in keys else None,
     )
+    a.gate_title, a.gate_fields = gate_view(a.gate_kind, a.gate_detail)
     # Source/why are derived only when the query joined runs(+triggers);
     # a bare SELECT * row leaves them None.
     if "run_trigger" in keys:
@@ -205,7 +137,9 @@ def _row_to_approval(row) -> Approval:
         )
         a.source_kind = kind
         a.source_label = label
-        a.why_gated = why_gated(a.classification, autonomy, a.tool, a.gate_kind)
+        a.why_gated = why_gated(
+            a.classification, autonomy, a.tool, a.gate_kind, a.gate_detail
+        )
     return a
 
 
@@ -220,13 +154,14 @@ class ApprovalStore:
         args: dict,
         classification: str | None = None,
         gate_kind: str | None = None,
+        gate_detail: dict | None = None,
     ) -> str:
         approval_id = uuid.uuid4().hex[:12]
         await self.db.conn.execute(
             "INSERT INTO approvals "
             "(id, run_id, tool, args_json, status, created_at, classification, "
-            "gate_kind) "
-            "VALUES (?, ?, ?, ?, 'pending', ?, ?, ?)",
+            "gate_kind, gate_detail) "
+            "VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?)",
             (
                 approval_id,
                 run_id,
@@ -235,6 +170,7 @@ class ApprovalStore:
                 utcnow(),
                 classification,
                 gate_kind,
+                json.dumps(gate_detail) if gate_detail else None,
             ),
         )
         await self.db.conn.commit()
@@ -358,6 +294,9 @@ class ApprovalStore:
                 "source_kind": a.source_kind,
                 "source_label": a.source_label,
                 "why_gated": a.why_gated,
+                "gate_detail": a.gate_detail,
+                "gate_title": a.gate_title,
+                "gate_fields": a.gate_fields,
                 "outcome_is_error": is_error,
                 "outcome_digest": r["outcome_digest"] if is_error is not None else None,
             }

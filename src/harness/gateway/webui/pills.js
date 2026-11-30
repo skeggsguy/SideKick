@@ -166,11 +166,12 @@ export function finishToolPill(isError, text, chars, pill) {
   if (pill === pendingPill) pendingPill = null; // only the global holder clears it
 }
 
-// The model hit HARNESS_MAX_TOKENS mid-response — never leave that silent.
+// The model hit its output-token cap mid-response (effort.json → thinking_budget
+// sets it) — never leave that silent.
 export function addTruncatedChip() {
   endThinking();
   finalizeAgentBubble();
   pillRow = null;
   chatLog.appendChild(el("div", "truncated-chip",
-    "⚠ Response truncated — hit the output-token limit (lower the effort, or raise HARNESS_MAX_TOKENS, to allow longer answers)"));
+    "⚠ Response truncated — hit the output-token limit (lower the effort, or raise thinking_budget in effort.json, to allow longer answers)"));
 }

@@ -6,22 +6,35 @@
    and never showed Stop.
 
    Transitions under test (runstate.js unless noted):
-     T30 observeLeave ....... the screen leaves the session → clear (+ Send)
-     T31 observeJoin ........ the /messages live join → arm (Stop + watch)
+     T30 observeLeave ....... (observe.js) the screen leaves → clear (+ Send)
+     T31 observeJoin ........ (observe.js) the /messages join → arm (Stop+watch)
+     screenEnter ............ (observe.js) every screen change restates the
+                              composer for the NEW screen (multi-chat-stop;
+                              absorbed BK-057's toast/Fire-now mount arm)
      T06 paintRerouted ...... a rerouted run event for the screen arms too
      T10/T11/T18/T22 ........ every terminal clears it
-     T09/T10/T11/T13/T14 .... the OWN-stream terminals keep Stop while armed
+     T09–T14 ................ an own stream ending in ANOTHER chat never
+                              touches the observed screen (multi-chat-stop)
      T32 observeTick ........ (resync.js) the watch: T27 on the observed run
      T20 visibleResume ...... (resync.js) hidden mid-run → the one verdict
    Fixtures arm ui directly (the project's test seam); deps are replay.js's
-   real arithmetic plus a scripted /live. DOM-free, rAF-free. */
+   real arithmetic plus a scripted /live. DOM-free, rAF-free.
+
+   BK-057 step 3 split the ENTRY half (T30/T31/T33) into observe.js at
+   runstate's 420-line cap — the arm/clear WRITES stayed in runstate.js (the
+   ONE-writer rule), so these checks import from both. BK-057 also rides T31:
+   a live:null join on a screen carrying a bg run's T28 mark ARMS Stop — the
+   mark is a claim, not a clear — and with the mark gone the same join
+   restates Send, the release that frees a Stop whose run_done was missed. */
 
 import { ui } from "./state.js";
 import {
-  stopTarget, stopRequest, observeLeave, observeJoin, paintRerouted,
+  stopRequest, paintRerouted,
   runStopped, runError, runFinish, runDoneWatched, abandonRun, sendFailed,
   sendRejected, streamEndSilent, noteRunTerminal, applyEffects,
 } from "./runstate.js";
+import { stopTarget } from "./runclaims.js"; // multi-chat-stop: the derived predicates' module
+import { observeLeave, observeJoin, screenEnter } from "./observe.js"; // BK-057: the entry half, split at runstate's cap
 import { observeTick, rowJoin, visibleResume } from "./resync.js";
 import {
   alreadyPainted, markPainted, joinReason, raiseWatermark, storedWatermark,
@@ -50,6 +63,12 @@ const fetcher = (res) => {
 const neverAsk = async () => { throw new Error("must not ask /live here"); };
 const names = (effects) => (effects || []).map((e) => e[0]);
 const composerOf = (effects) => (effects || []).filter((e) => e[0] === "composer").map((e) => e[1]);
+// This page's own chat stream (state.js ui.liveTurns — one turn per stream).
+const turnOn = (session, detached) => {
+  const t = detached ? { session, detached: true } : { session };
+  ui.liveTurns.push(t);
+  return t;
+};
 
 // An observer page: B opened S while the iPad's run was mid-answer. The join
 // primed the slot exactly as replay.consumeLiveJoin does (attributed run,
@@ -83,24 +102,27 @@ test("arm (T31): an empty-tail join arms with no run named; the first rerouted e
     names(fx).filter((n) => n === "composer" || n === "observeWatch"), []);
 });
 
-test("no arm (T31): no live run, a fetch that failed, an off-screen join, an already-ended run", () => {
+test("no arm (T31): no live run ⇒ Send only; a failed fetch, an off-screen join, an ended run change nothing", () => {
   ui.sessionId = S;
-  eq("live null: nothing to observe ⇒ no effects", observeJoin(S, null), null);
+  // BK-057: a null join with nothing live RESTATES Send — the release half of
+  // "the mark is the hold" (it frees a Stop a stale bg mark armed, via T34).
+  eq("live null, nothing live ⇒ composer rests at send", observeJoin(S, null), [["composer", "send"]]);
   eq("live undefined (fetch failed / old server): unknown ⇒ no change", observeJoin(S, undefined), null);
   eq("off-screen: a join for a session no longer on screen arms nothing", observeJoin(T, liveOf([delta(1)], 1)), null);
   noteRunTerminal(S, R1);
-  eq("terminal: run_done already passed this run ⇒ no arm", observeJoin(S, liveOf([delta(2)], 2)), []);
+  // multi-chat-stop: a refused arm RESTATES the screen (was [] — no restate).
+  eq("terminal: run_done already passed this run ⇒ no arm, the screen restated", observeJoin(S, liveOf([delta(2)], 2)), [["composer", "send"]]);
   eq("no arm: observed stays null throughout", ui.observed, null);
 });
 
-test("own runs never observe (T31/T06): this page's liveTurn or resync already owns Stop", () => {
+test("own runs never observe (T31/T06): this page's own turn or resync already owns Stop", () => {
   ui.sessionId = S;
-  ui.liveTurn = { session: S };
-  eq("own liveTurn: the join arms nothing", observeJoin(S, liveOf([delta(1)], 1)), []);
-  eq("own liveTurn: a rerouted event arms nothing", names(paintRerouted(delta(2), deps())), ["statusEvent", "paint"]);
-  ui.liveTurn = null;
-  ui.resync = { id: S, seen: false };
-  eq("own resync: the join arms nothing", observeJoin(S, liveOf([delta(3)], 3)), []);
+  turnOn(S);
+  eq("own turn: the join arms nothing (restates the turn's Stop; no watch)", observeJoin(S, liveOf([delta(1)], 1)), [["composer", "stop"]]);
+  eq("own turn: a rerouted event arms nothing", names(paintRerouted(delta(2), deps())), ["statusEvent", "paint"]);
+  ui.liveTurns = [];
+  ui.resync[S] = { id: S, seen: false };
+  eq("own resync: the join arms nothing (restates its Stop; no watch)", observeJoin(S, liveOf([delta(3)], 3)), [["composer", "stop"]]);
   eq("own: observed stays null", ui.observed, null);
 });
 
@@ -128,11 +150,18 @@ test("switch (T30): leaving the session shows Send there; coming back re-arms fr
   eq("+ New chat (leave to null): cleared too", observeLeave(null), [["composer", "send"]]);
 });
 
-test("switch (T30): with this page's OWN turn live elsewhere, leaving keeps Stop for that turn", () => {
+test("switch (screenEnter, multi-chat-stop): leaving the observed chat restates the composer for the DESTINATION", () => {
+  // Was "leaving keeps Stop for that turn" via observeLeave's withheld Send —
+  // the page-wide hold. The destination's own claims decide now.
   observing();
-  ui.liveTurn = { session: T, detached: true };
-  eq("own turn live: cleared, but NO composer hand-back", observeLeave(T), []);
-  check("own turn live: Stop targets the own turn", ui.observed === null && stopTarget() === T);
+  const own = turnOn(T, true); // this page's own stream on T, latched (the screen was S)
+  ui.sessionId = T; // the picker writes the screen first
+  eq("to the own turn's chat: observed cleared, Stop — T's own stream claims T", screenEnter(T), [["composer", "stop"]]);
+  check("... T35 un-latched T's stream; Stop targets it", ui.observed === null && own.detached === false && stopTarget() === T);
+  observing();
+  ui.sessionId = "quiet";
+  eq("to a quiet chat beside the same own turn: Send (T's run is T's)", screenEnter("quiet"), [["composer", "send"]]);
+  check("... observed cleared, nothing to stop here", ui.observed === null && stopTarget() === null);
 });
 
 test("terminal (T10): a rerouted `stopped` ends observing — Send + the stopped state, no reload", () => {
@@ -164,22 +193,26 @@ test("terminal (T18): the observed run finishing normally (rerouted run_done) ha
   eq("run_done: row stop, close, finalize, picker reload, then composer → send", names(fx),
     ["statusStop", "closeSegments", "finalizeBubble", "pickerReload", "composer"]);
   eq("run_done: the composer goes to send", composerOf(fx), ["send"]);
-  ui.liveTurn = { session: T };
+  turnOn(T);
   observing(R2);
-  eq("run_done with an own turn live elsewhere: no hand-back", composerOf(runDoneWatched(ev("run_done", 7, R2))), []);
+  // multi-chat-stop (was [] — the page-wide hold): T's turn is T's chat's.
+  eq("run_done with an own turn live elsewhere: Send — this chat is idle", composerOf(runDoneWatched(ev("run_done", 7, R2))), ["send"]);
 });
 
-test("own-stream terminals keep Stop while a run is observed (T09/T10/T11/T13/T14/T12)", () => {
-  // This page's own turn on T finished while the screen shows S observed —
-  // its hand-back would strand the observed run with no Stop (D4's rule).
-  const own = () => { observing(); ui.liveTurn = { session: T, detached: true }; };
-  own(); eq("T09 done: no send", composerOf(runFinish({ type: "done" })), []);
-  own(); eq("T10 own stopped (chat SSE, no session_id): no send", composerOf(runStopped({ type: "stopped" })), []);
-  own(); eq("T11 own error: no send", composerOf(runError({ type: "error", error: "e" })), []);
-  own(); eq("T13 send failed: no send", composerOf(sendFailed("m", false)), []);
-  own(); eq("T14 silent end: no send", composerOf(streamEndSilent()), []);
-  own(); eq("T12 rejected: composer stays stop", composerOf(sendRejected("busy")), ["stop"]);
-  check("own terminals: the observed run is still the Stop target", ui.observed?.id === S && stopTarget() === S);
+test("own-stream terminals in ANOTHER chat never touch the observed screen (T09/T10/T11/T13/T14/T12)", () => {
+  // This page's own turn on T finishes while the screen shows S observed: the
+  // terminal is T's chat's — no row, no composer here (multi-chat-stop; the
+  // old D4 hold reached "no send" by withholding a page-wide hand-back).
+  const own = () => { observing(); return turnOn(T, true); };
+  eq("T09 done: nothing", runFinish({ type: "done" }, own()), []);
+  eq("T10 own stopped (chat SSE, no session_id): nothing", runStopped({ type: "stopped" }, own()), []);
+  eq("T11 own error: nothing", runError({ type: "error", error: "e" }, own()), []);
+  eq("T13 send failed: the line only", sendFailed(own(), "m", false), [["errorMsg", "m"]]);
+  eq("T14 silent end: nothing", streamEndSilent(own(), false), []);
+  // Changed: was composer ["stop"] (the hold re-stating an unflipped button).
+  eq("T12 rejected: the line only", sendRejected(own(), "busy"), [["errorMsg", "busy"]]);
+  check("own terminals: the observed run is still the Stop target, every own turn retired",
+    ui.observed?.id === S && stopTarget() === S && ui.liveTurns.length === 0);
 });
 
 test("T22: the one clear retires an observed run too — scoped to its session", () => {
@@ -302,4 +335,137 @@ test("row join (T34): live or bg_live opens the row; bg_live sets/clears the T28
   check("... the mark survives an unknown", !!ui.bgLive[S]);
   eq("fetch failed (live undefined): unknown ⇒ nothing", rowJoin(S, undefined, view), null);
   eq("off-screen: nothing", rowJoin(T, live, null), null);
+});
+
+// ── BK-057 step 3: the join must NOT disarm a background run ───────────────
+// A page that opens a scheduled run's chat mid-run joins while the chat-
+// liveness predicate says live:null (a bg run has no ChatRun — gateway/
+// live.py) and T28's run_start fired before this page existed: T31's mark
+// branch is the ONLY arming site left. events.js's wireScreen join hook runs
+// the pair in order — rowJoin first (restates the mark from bg_live), then
+// observeJoin (reads it).
+
+test("bg join (BK-057): a marked screen's live:null join ARMS Stop; the mark is the hold, not a clear", () => {
+  ui.sessionId = S;
+  ui.bgLive[S] = { gap: false }; // T28's mark, restated by rowJoin's bg_live
+  eq("marked join: composer→stop, and nothing else", observeJoin(S, null), [["composer", "stop"]]);
+  check("marked join: the mark SURVIVES (the resume still owes the heal)", ui.bgLive[S]?.gap === false);
+  eq("... stopTarget names the marked screen", stopTarget(), S);
+  eq("... Stop posts the session's /stop (step 2 answers 202 for a bg run)", stopRequest(), [["netStop", S]]);
+  eq("undefined (fetch failed): unknown — even a marked screen changes nothing", observeJoin(S, undefined), null);
+});
+
+test("bg join (BK-057): the wireScreen pair arms a mid-run open; the bg_live:null heal releases Send", () => {
+  ui.sessionId = S;
+  const view = { started_ms: 1000, phase: { type: "tool_call", tool: "web_search" } };
+  // Mid-run open of a scheduled run: the fetch says live:null, bg_live names it.
+  eq("T34 half: the row joins at bg_live's phase and SETS the mark", rowJoin(S, null, view), [["statusJoin", view]]);
+  eq("T31 half: the join that follows arms Stop from the mark", observeJoin(S, null), [["composer", "stop"]]);
+  check("pair: the mark lives on with the run", ui.bgLive[S]?.gap === false);
+  // The run's run_done was missed (the page was hidden); a later render says
+  // nothing runs — T34 heals the stale mark and T31 FREES the composer: the
+  // D4 hold ends exactly where the run's evidence does.
+  eq("T34: bg_live:null clears the stale mark", rowJoin(S, null, null), []);
+  eq("T31: the freed join restates Send", observeJoin(S, null), [["composer", "send"]]);
+  eq("... nothing left to stop", stopTarget(), null);
+});
+
+test("join hook (multi-chat-stop): a live join that arms nothing still restates — the rowJoin before it may have moved a mark", () => {
+  // The wireScreen pair: rowJoin(bg_live) then observeJoin(live). With the
+  // live run's arm refused (its run_done stamp already landed) the mark
+  // rowJoin just SET is a new claim on the screen — the join must say so.
+  ui.sessionId = S;
+  noteRunTerminal(S, R1);
+  const view = { started_ms: 1000, phase: { type: "tool_call", tool: "web_search" } };
+  rowJoin(S, liveOf([delta(1)], 1), view); // sets the mark (bgRunStart's composer effect is not rowJoin's)
+  eq("refused arm beside a freshly set mark: Stop", observeJoin(S, liveOf([delta(1)], 1)), [["composer", "stop"]]);
+  rowJoin(S, liveOf([delta(1)], 1), null); // bg_live null: the mark heals away
+  eq("... and beside a freshly CLEARED mark: Send", observeJoin(S, liveOf([delta(1)], 1)), [["composer", "send"]]);
+});
+
+test("bg join (BK-057): a marked join clears a stale OBSERVED premise and STAYS armed", () => {
+  observing(); // a BK-034 chat-run premise on S
+  ui.bgLive[S] = { gap: false };
+  eq("mark beats the dead chat premise: stop, not the clear's send", observeJoin(S, null), [["composer", "stop"]]);
+  check("... observed cleared (its chat run's premise died)", ui.observed === null);
+  eq("... Stop now names the run through the MARK", stopTarget(), S);
+});
+
+test("bg join (BK-057): the no-mark release restates STOP while another claim holds the screen", () => {
+  // multi-chat-stop: the release RESTATES (was [] — a withheld Send); with the
+  // composer derived from the screen's claims, restating is always safe.
+  ui.sessionId = S;
+  turnOn(S, true); // this page's own turn (the screen came back pre-T35)
+  eq("own turn live: Stop", observeJoin(S, null), [["composer", "stop"]]);
+  ui.liveTurns = [];
+  ui.resync[S] = { id: S, seen: true };
+  eq("own resync live: Stop", observeJoin(S, null), [["composer", "stop"]]);
+});
+
+test("bg Stop (BK-057): leaving the marked screen frees the button — the mark holds only ITS screen", () => {
+  ui.sessionId = S;
+  ui.bgLive[S] = { gap: false };
+  check("on its screen: Stop targets the marked session", stopTarget() === S);
+  ui.sessionId = T; // the picker moves; the destination's join runs next
+  check("left: the mark buys nothing on this screen — nothing to stop",
+    stopTarget() === null && stopRequest() === null);
+  check("... the mark is KEPT (a missed run_done still owes its heal)", ui.bgLive[S]?.gap === false);
+  eq("... and the destination's join restates Send", observeJoin(T, null), [["composer", "send"]]);
+  ui.sessionId = S; // back on it
+  eq("back: the join re-arms Stop from the surviving mark", observeJoin(S, null), [["composer", "stop"]]);
+});
+
+// screenEnter (multi-chat-stop) replaced BK-057's bgArm: the mount still
+// arms from the mark, and now restates Send where nothing claims the screen
+// (bgArm returned [] there and left the old screen's mode standing).
+test("screen mount (BK-057 → screenEnter): a marked screen opened by the toast/Fire-now path arms Stop (no /messages join runs there)", () => {
+  ui.sessionId = S;
+  ui.bgLive[S] = { gap: true }; // a mark that still owes its heal
+  eq("marked mount: composer→stop", screenEnter(S), [["composer", "stop"]]);
+  check("... the mark is only READ (re-marking would clobber the pending gap/T34 heal)",
+    ui.bgLive[S]?.gap === true);
+  eq("... and Stop posts the session's own /stop", stopRequest(), [["netStop", S]]);
+  delete ui.bgLive[S];
+  eq("mark gone: the mount restates Send (was [] — no restate at all)", screenEnter(S), [["composer", "send"]]);
+});
+
+test("screen mount (BK-057 → screenEnter): only THIS screen's claims arm — another session's run buys nothing", () => {
+  ui.sessionId = S;
+  ui.bgLive["elsewhere"] = { gap: false };
+  turnOn("own-elsewhere");
+  eq("a mark and an own stream on other sessions: Send", screenEnter(S), [["composer", "send"]]);
+  ui.sessionId = "elsewhere";
+  eq("the same mark on screen: armed", screenEnter("elsewhere"), [["composer", "stop"]]);
+  ui.sessionId = null;
+  eq("null screen (New chat): Send — no unannounced own stream here", screenEnter(null), [["composer", "send"]]);
+});
+
+// ── BK-057 step 4: the join path with a SECOND live run (cross-target) ─────
+// With this page's own chat turn latched away, the wireScreen pair is what
+// arms Stop on the marked screen — and its release hands the button to the
+// screen's own claims — multi-chat-stop retired the old T04 chain that rolled
+// the button onto the off-screen own run).
+
+test("bg join (BK-057): pair with an own turn latched away — arms the SCREEN's run; the heal frees THIS screen", () => {
+  ui.sessionId = S;
+  turnOn("own-turn", true);
+  const view = { started_ms: 1000, phase: { type: "tool_call", tool: "web_search" } };
+  eq("T34 half: the mark restates from bg_live", rowJoin(S, null, view), [["statusJoin", view]]);
+  eq("T31 half: the marked join arms the SCREEN's run", observeJoin(S, null), [["composer", "stop"]]);
+  eq("... and the click names it, not the off-screen own turn", stopRequest(), [["netStop", S]]);
+  eq("T34: the bg_live:null heal frees the stale mark", rowJoin(S, null, null), []);
+  // multi-chat-stop (was [] + Stop rolling onto "own-turn"):
+  eq("T31: the freed join restates Send — the own run is its own chat's", observeJoin(S, null), [["composer", "send"]]);
+  eq("... Stop here reaches nothing", stopTarget(), null);
+});
+
+test("bg mount (BK-057): the mount arm beside an own turn elsewhere — Stop names the marked screen, and only that screen", () => {
+  ui.sessionId = S;
+  ui.bgLive[S] = { gap: false };
+  turnOn("own-turn", true);
+  eq("mount: composer→stop", screenEnter(S), [["composer", "stop"]]);
+  eq("... the click names the SCREEN's bg run", stopRequest(), [["netStop", S]]);
+  ui.sessionId = "own-turn"; // back on the page's own (latched) stream's chat
+  eq("its own chat: Stop again, the own stream is the target", screenEnter("own-turn"), [["composer", "stop"]]);
+  eq("... the target", stopTarget(), "own-turn");
 });

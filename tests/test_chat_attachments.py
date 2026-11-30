@@ -76,6 +76,7 @@ def _live():
 @pytest.fixture
 async def client(db, file_root):
     gw = Gateway(
+        chat_effort="high",
         sessions=SessionStore(db),
         runs=RunStore(db),
         approval_store=ApprovalStore(db),

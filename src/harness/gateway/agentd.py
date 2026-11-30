@@ -15,17 +15,23 @@ from typing import Callable
 from dotenv import load_dotenv
 
 from ..core.agent import Agent
-from ..core.approvals import ApprovalWaiter
+from ..core.approvals import ApprovalWaiter, deferred_approver
 from ..core.events import EventBus
 from ..core.naming import SessionNamer
 from ..core.orchestrator import Orchestrator
-from ..core.policy import ActionClass, Autonomy, deferred_approver
+from ..core.policy import ActionClass, Autonomy
 from ..core.prediction import ApprovalPredictor
-from ..composition import build_agent, open_memory, sonnet_available
+from ..composition import (
+    area_efforts,
+    build_agent,
+    local_model,
+    open_memory,
+    sonnet_available,
+    utility_provider,
+)
 from ..prompt import user_name
 from .approval_text import approval_summary
 from ..tools.notify import NotifyTool
-from ..providers.apple_fm import AppleFMProvider
 from ..providers.ollama_provider import Classifier
 from ..scheduler import Scheduler
 from ..scheduler.watchers import GmailWatcher, WatcherRunner
@@ -33,6 +39,7 @@ from ..scheduler.watchers.gmail import GoogleGmailAPI
 from ..store.client_config import ClientConfigStore
 from ..store.watch_state import WatchStateStore
 from ..store import Database, default_db_path
+from ..store.approval_copy import gate_summary
 from ..store.approvals import ApprovalStore
 from ..store.audit import AllowlistStore, AuditStore
 from ..store.runs import RunStore
@@ -52,8 +59,9 @@ from .preview import ApprovalPreviews
 from .stt import WhisperTranscriber
 from .broadcast import RunBroadcaster
 from .live import BgLive
-from .model_status import SlotWatcher, make_slots_fetch
+from .model_status import SlotClaims, SlotWatcher, make_slots_fetch
 from .push import PushService
+from .state import max_chats_from_env
 
 import os
 
@@ -71,13 +79,15 @@ def background_agent_factory(
     return lambda autonomy: agent_factory(autonomy)
 
 
-def _slot_watcher(local_url: str | None):
+def _slot_watcher(local_url: str | None, claims: SlotClaims):
     """BK-041 G2b: bg runs ride the local lane, so their rows get the same
-    busy/reading status a chat's does (None without a local server)."""
+    busy/reading status a chat's does (None without a local server). `claims`
+    is the Gateway's: chats and bg runs must share one registry, or one of
+    them takes the other's slot."""
     if not local_url:
         return None
     fetch = make_slots_fetch(local_url)
-    return lambda emit: SlotWatcher(fetch, emit)
+    return lambda emit: SlotWatcher(fetch, emit, claims=claims)
 
 
 def make_on_pending(
@@ -122,18 +132,23 @@ def make_on_pending(
                 )
             except Exception:
                 resolved = None
-        await push.notify_all(
-            title, approval_summary(tool, args, resolved), url="/#approvals"
-        )
+        # A gate-parked call (origin change, budget…) is about the gate, not
+        # the tool's args — "browser_snapshot" with no args says nothing.
+        body = (
+            gate_summary(a.gate_title, a.gate_fields) if a else None
+        ) or approval_summary(tool, args, resolved)
+        await push.notify_all(title, body, url="/#approvals")
 
     return on_pending
 
 
-def build_watchers(db, bus) -> list[WatcherRunner]:
+def build_watchers(db, bus, model: str) -> list[WatcherRunner]:
     """Watchers the daemon should run. Gmail needs a cached Google token and
-    can be disabled with HARNESS_GMAIL_WATCHER=off; triage runs on the
-    on-device Apple Foundation Model (mail stays local; triage failure raises
-    the email as actionable rather than dropping it)."""
+    can be disabled with HARNESS_GMAIL_WATCHER=off; triage runs on the utility
+    backend (utility_provider: the local server's utility lane by default, or
+    the on-device Apple model — mail stays on this box either way; triage
+    failure raises the email as actionable rather than dropping it). `model`
+    is the served local model, resolved once at startup."""
     if os.environ.get("HARNESS_GMAIL_WATCHER", "on").lower() in ("off", "0", "false"):
         return []
     from mcp_servers.google_workspace.auth import token_path
@@ -145,7 +160,7 @@ def build_watchers(db, bus) -> list[WatcherRunner]:
             file=sys.stderr,
         )
         return []
-    classifier = Classifier(AppleFMProvider())
+    classifier = Classifier(utility_provider(model))
     watcher = GmailWatcher(GoogleGmailAPI(), classifier, WatchStateStore(db))
     return [WatcherRunner(watcher, bus)]
 
@@ -191,14 +206,18 @@ async def amain() -> None:
         )
         on_pending = make_on_pending(push, approval_store, broadcaster, previews)
 
-        # P(approve) forecasting on parked approvals (fire-and-forget;
-        # on-device Apple FM). HARNESS_APPROVAL_PREDICTION=off disables.
+        # The served model, resolved ONCE for the three utility sites below
+        # (prediction, naming, the gmail watcher); each gets its own
+        # utility_provider() instance — last_error is per instance.
+        model = local_model()
+        # P(approve) forecasting on parked approvals (fire-and-forget; the
+        # utility backend). HARNESS_APPROVAL_PREDICTION=off disables.
         predictor = None
         if os.environ.get("HARNESS_APPROVAL_PREDICTION", "on").lower() not in (
             "off", "0", "false",
         ):
             predictor = ApprovalPredictor(
-                Classifier(AppleFMProvider()), approval_store, run_store
+                Classifier(utility_provider(model)), approval_store, run_store
             )
 
         waiter = ApprovalWaiter(
@@ -250,9 +269,9 @@ async def amain() -> None:
             for t in _catalog_agent.registry.all()
         ]
 
-        # Local-only chat naming: degrade to NULL → "New chat" when the model
-        # is unavailable.
-        namer = SessionNamer(AppleFMProvider(), sessions, run_store)
+        # Local-only chat naming: degrade to NULL → "New chat" when the
+        # utility backend is unavailable.
+        namer = SessionNamer(utility_provider(model), sessions, run_store)
 
         # In-process Whisper dictation; the model lazy-loads on first use, so
         # there is no startup cost and no background task to supervise.
@@ -277,11 +296,15 @@ async def amain() -> None:
             await push.notify_all(title, text, url=url)
 
         bg_live = BgLive()
+        slot_claims = SlotClaims()  # one per process: chats + bg runs
 
         def on_run_event(ev: dict) -> None:
             bg_live.observe(ev)  # BK-041 G4: /messages' bg_live
             broadcaster.publish(ev)
 
+        # effort.json → areas: one read for every turn the daemon starts — bg
+        # runs here, web chats that name no level via the Gateway below.
+        efforts = area_efforts()
         # Background runs (cron + watcher) ride the same lane as chat: on the
         # fork's -np 1 slot a chat waits behind a run's in-flight call rather
         # than cutting it (see background_agent_factory).
@@ -290,12 +313,13 @@ async def amain() -> None:
             sessions,
             background_agent_factory(agent_factory),
             waiter,
+            efforts=efforts,
             on_run_complete=on_run_complete,
             on_run_event=on_run_event,
-            slot_watcher=_slot_watcher(os.environ.get("HARNESS_LOCAL_URL")),
+            slot_watcher=_slot_watcher(os.environ.get("HARNESS_LOCAL_URL"), slot_claims),
         )
         scheduler = Scheduler(triggers, bus)
-        watcher_runners = build_watchers(db, bus)
+        watcher_runners = build_watchers(db, bus, model)
 
         host = os.environ.get("HARNESS_HOST", "127.0.0.1")
         port = int(os.environ.get("HARNESS_PORT", DEFAULT_PORT))
@@ -308,6 +332,7 @@ async def amain() -> None:
             bus=bus,
             push=push,
             agent_factory=agent_factory,
+            chat_effort=efforts["chat"],  # /api/chat with no effort; /api/health
             memory=memory,
             client_config=client_config,
             broadcaster=broadcaster,
@@ -321,12 +346,18 @@ async def amain() -> None:
             stt=stt,
             # The orchestrator's own set, by reference: the chat 409 reads it.
             background_sessions=orchestrator.background_sessions,
+            # The orchestrator's own stop-handle dict, by reference too:
+            # POST /api/chat/{id}/stop stops a bg run through it (BK-057).
+            background_runs=orchestrator.background_runs,
             bg_live=bg_live,
             # Enables the chat /slots poller for the live model-status row.
             local_url=os.environ.get("HARNESS_LOCAL_URL"),
+            slot_claims=slot_claims,  # the same registry the bg watchers use
             # Gates the Sonnet chat entry (the key's only remaining purpose).
             sonnet_available=sonnet_available(),
             user_name=user_name(),
+            # HARNESS_MAX_CHATS: chats live at once; the next send 409s.
+            max_chats=max_chats_from_env(),
         )
         app = create_app(gw)
         server = build_server(app, host, port)

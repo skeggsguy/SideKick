@@ -20,6 +20,7 @@ import sys
 from dotenv import load_dotenv
 
 from harness.core.session import Session
+from harness.composition import area_efforts
 from harness.main import build_agent
 
 EXPECTED = "blue-narwhal-42"
@@ -40,6 +41,9 @@ async def main() -> int:
     answer = await agent.run_turn(
         session,
         "Read the file scratch/hello.txt and tell me the secret passphrase.",
+        # A chat turn: the chat area's level. Sonnet passes none — its
+        # provider is pinned to medium (composition.CHAT_SONNET_EFFORT).
+        effort=None if chat_model else area_efforts()["chat"],
     )
 
     usage = agent.last_run["usage"] if agent.last_run else None

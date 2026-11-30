@@ -11,16 +11,27 @@ from __future__ import annotations
 from typing import Any
 
 from ..core.policy import ActionClass
+from ..memory.retrieval import (
+    ALWAYS_ON_CHAR_BUDGET,
+    ALWAYS_ON_MAX_FACTS,
+    select_always_on,
+)
 from ..memory.store import CATEGORIES, MemoryStore
 from .base import Tool
+
+_ALWAYS_ON_CATS = ("profile", "preference")
 
 
 class RememberTool(Tool):
     name = "remember"
     description = (
         "Save a durable fact about the user to long-term memory (it will be "
-        "recalled in future sessions). Write it third-person and "
-        "self-contained, e.g. 'Tom prefers briefings before 7:30am.'"
+        "recalled in future sessions). Write it third-person, self-contained, "
+        "and concise (1–2 short sentences, ideally under ~220 chars — never a "
+        "multi-paragraph dump), e.g. 'Tom prefers briefings before 7:30am.' "
+        "Use profile/preference ONLY for global identity or assistant-behavior "
+        "rules that apply to every chat; topic-specific rules go in procedure "
+        "or project."
     )
     input_schema: dict[str, Any] = {
         "type": "object",
@@ -31,6 +42,14 @@ class RememberTool(Tool):
                 "enum": list(CATEGORIES),
                 "description": "What kind of fact this is.",
             },
+            "core": {
+                "type": "boolean",
+                "description": (
+                    "Optional: set true ONLY for verified core profile/preference "
+                    "facts that belong in every session's system prompt "
+                    "(confidence 1.0, protected from eviction)."
+                ),
+            },
         },
         "required": ["content", "category"],
     }
@@ -40,7 +59,11 @@ class RememberTool(Tool):
         self.store = store
 
     async def run(self, args: dict[str, Any]) -> str:
-        fact_id, created = await self.store.add_fact(args["content"], args["category"])
+        category = args["category"]
+        confidence = 1.0 if (args.get("core") and category in _ALWAYS_ON_CATS) else 0.8
+        fact_id, created = await self.store.add_fact(
+            args["content"], category, confidence=confidence
+        )
         if created:
             return f"Remembered (fact {fact_id})."
         return f"Already known — refreshed existing fact {fact_id}."
@@ -92,15 +115,29 @@ class RecallTool(Tool):
             if total and not facts:
                 return f"No facts at offset {offset} — only {total} active facts."
             end = offset + len(facts)
+            notes: list[str] = []
+            if offset == 0:
+                kept, overflow = await select_always_on(self.store)
+                if overflow > 0:
+                    used = sum(len(f.content) for f in kept)
+                    notes.append(
+                        f"WARNING: always-on profile/preference overflow — "
+                        f"{len(kept)} facts fit ({used}/{ALWAYS_ON_CHAR_BUDGET} chars, "
+                        f"cap {ALWAYS_ON_MAX_FACTS} facts), {overflow} fact(s) are "
+                        "SILENTLY dropped from <user_profile>"
+                    )
             if end < total:
-                footer = (
-                    f"\nshowing {offset + 1}–{end} of {total} active facts — "
+                notes.append(
+                    f"showing {offset + 1}–{end} of {total} active facts — "
                     f"call recall again with offset={end} to continue"
                 )
+            if notes:
+                footer = "\n" + "\n".join(notes)
         if not facts:
             return "No matching facts in memory."
         return "\n".join(
-            f"[{f.id}] ({f.category}, saved {f.updated_at[:10]}, last recalled "
+            f"[{f.id}] ({f.category}, conf {f.confidence:.2f}, saved "
+            f"{f.updated_at[:10]}, last recalled "
             f"{f.last_recalled_at[:10] if f.last_recalled_at else 'never'}) "
             f"{f.content}"
             for f in facts

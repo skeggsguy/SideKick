@@ -20,6 +20,7 @@ Everything here is offline after the first launch; repeat runs reuse the venv.
 1. Create Python venv: `cd $WORKDIR && uv venv --seed`
 2. Pip install Playwright: `pip install playwright`
 3. Install Chromium headless shell: `playwright install chromium-headless-shell` (browser caches in ~/Library/Caches/ms-playwright; reused across runs). On macOS it needs no system libraries — nothing else to install.
+4. Install WebKit too: `playwright install webkit` (cached the same way). The devices are Safari home-screen PWAs, so **WebKit is the primary engine** for every check; Chromium is a secondary cross-check, never a substitute — a WebKit-skipped run must say so in the verdict.
 
 ## Preflight: port 8899 must be free
 
@@ -71,6 +72,8 @@ Violation = token leak + unauthorized Anthropic spend + real Google tool executi
 ## Playwright constraints
 
 - **CSP breaks `wait_for_function` (string eval).** Poll from Python using function-form: `await page.evaluate("() => { return document.querySelector('#foo')?.textContent }")` — no string interpolation.
+- **WebKit: always `service_workers="block"`.** Create the context with `ctx = await browser.new_context(viewport=..., service_workers="block")`. Without it, once `sw.js` registers and claims the page (~1 s after load), Playwright's WebKit stops answering `evaluate`/locators at 0% CPU — every click times out and the page looks "hung" (diagnosed 2026-11-09: blocking the SW, `sw.js` or `push.js` each cures it; real Safari is unaffected). Only push-subscription checks need the SW — those can't be verified headless anyway.
+- **Tab selectors:** click the tab BUTTON, `button[data-tab="approvals"]` (likewise for other tabs). `#tab-approvals` is the hidden panel `<section>`, not the button — waiting for it to be visible before clicking never resolves.
 - **`networkidle` never fires** (infinite `/api/events` SSE). Use `"load"` + a short sleep instead: `await page.goto("http://127.0.0.1:8899", wait_until="load")` + `await page.wait_for_timeout(500)`.
 
 ## Mandatory checks
@@ -98,3 +101,20 @@ sleep 1
 ```
 
 The PID-file preflight means a crashed prior run's port is cleaned up before you launch a new one.
+
+## Device-proof criteria in the iOS simulator (no phone needed)
+
+When a criterion names the iPhone/iPad home-screen PWA (WebKit), prove it in Xcode's iOS
+simulator — the full simctl fleet is on this Mac (`xcrun simctl list devices available`):
+boot a device, open the app at `http://127.0.0.1:<port>` (localhost IS a secure context),
+Add to Home Screen in sim Safari for the true standalone PWA, and tap via XCUITest
+(`xcodebuild test` driving a minimal UI-test project against the booted sim — this Mac's
+Xcode 27 ships no Simulator.app, so `osascript` System Events window clicks have no window
+to target; Add to Home Screen sits at Page Menu → Share → View More → Add to Home Screen on
+iPhone, and on iPad tap the toolbar Share button directly, not through the page-menu
+popover). Objective readback for copy-type actions: read the device pasteboard with
+`xcrun simctl pbpaste <udid>` and byte-compare (iOS 27.2 simulators do NOT sync to the
+macOS pasteboard — host `pbpaste` stays empty; if the readback ever fails, paste into a sim
+app and screenshot instead). Screenshots: `xcrun simctl io <udid> screenshot <path>`. What
+this does NOT prove: the real-phone Tailscale/network hop — name that residue in the
+evidence file.

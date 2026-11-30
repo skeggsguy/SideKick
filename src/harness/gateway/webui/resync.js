@@ -7,26 +7,28 @@
 
    Ownership is unchanged: runstate.js stays the ONE writer of the lifecycle
    fields (state.js). This module READS ui and reaches every write through a
-   runstate export (abandonRun, noteRunTerminal, bgLiveClear, bgLiveGapAll,
-   observeLive) —
-   the write-ownership pin scans it like any other non-runstate module.
-   DAG: resync → runstate → state; runstate never imports this module. Same
-   purity as runstate: replay's arithmetic and the /live fetch arrive as the
-   injected `deps` bag, renderers as returned effect tokens. */
+   runstate export (abandonRun, noteRunTerminal, bgLiveClear, bgLiveGapAll)
+   or observe.js's T33 backstop (observeLive → runstate's observe) — the
+   write-ownership pin scans it like any other non-runstate module.
+   DAG: resync → observe → runstate → runclaims → state; runstate never
+   imports either (BK-057's split). Same purity as runstate: replay's arithmetic and the
+   /live fetch arrive as the injected `deps` bag, renderers as returned
+   effect tokens. */
 import { ui } from "./state.js";
-import {
-  abandonRun, bgLiveClear, bgLiveGapAll, bgRunStart, derivePhase, noteRunTerminal, observeLive, pendingFor,
-} from "./runstate.js";
+import { abandonRun, bgLiveClear, bgLiveGapAll, bgRunStart, noteRunTerminal } from "./runstate.js";
+import { derivePhase, pendingFor, turnFor } from "./runclaims.js";
+import { observeLive } from "./observe.js";
 
 // Transient, deliberately NOT on ui: the ids with a resyncVerdict in flight —
 // it NAMES the "resyncing" phase and gates nothing (the contract allows
 // concurrent verdicts exactly as today's resume + watchdog + run_done trio).
 const verdictsInFlight = new Set();
 
-// A projection for the tier / ?recoverdebug, never a guard input.
+// A projection for the tier / ?recoverdebug, never a guard input — per
+// session since multi-chat-stop (each chat has its own run state).
 export function phaseNow(id) {
   if (verdictsInFlight.has(id)) return "resyncing";
-  return derivePhase(ui.resync, ui.liveTurn);
+  return derivePhase(ui.resync[id] || null, turnFor(id));
 }
 
 // T17 run_done for the PENDING run: the event itself is the terminal verdict
@@ -40,27 +42,30 @@ export async function runDoneHeal(ev, deps) {
   return [...r.effects, ["pickerReload"]]; // reload AFTER the heal
 }
 
-// T20 back-to-visible: ONE verdict per subject — an armed resync or a primed
-// screen (watermark/provisional slot), plus a screen whose T28 run is in flight.
+// T20 back-to-visible: ONE verdict per subject — EVERY armed resync (one per
+// dropped stream, multi-chat-stop) or, with none armed, a primed screen
+// (watermark/provisional slot); plus a screen whose T28 run is in flight.
 // Socket reconnect + picker freshness stay in events.js (not run-lifecycle).
 export async function visibleResume(deps) {
   bgLiveGapAll(); // hidden ⇒ the socket was closed
-  const scr = ui.sessionId, ids = ui.resync ? [ui.resync.id] : [];
-  if (!ids.length && scr && (deps.storedWatermark(scr) != null || deps.isProvisionalSlot(scr))) ids.push(scr);
+  const scr = ui.sessionId, ids = Object.keys(ui.resync);
+  // A primed screen is a subject BESIDE other chats' resyncs (several chats
+  // stream at once — multi-chat-stop; the old `!ids.length` skipped it).
+  if (scr && !ids.includes(scr) && (deps.storedWatermark(scr) != null || deps.isProvisionalSlot(scr))) ids.push(scr);
   if (ui.bgLive[scr] && !ids.includes(scr)) ids.push(scr);
   const rs = [];
   for (const id of ids) rs.push(await resyncVerdict(id, false, deps));
   return rs.length ? { verdict: rs[0].verdict, effects: rs.flatMap((r) => r.effects) } : null;
 }
 
-// T21 watchdog tick: returns T27's verdict; ALL timer state (tries, the
-// netDetach retry POST, the clear on terminal/missing) stays with the timer
-// owner in events.js (§10.4) — timer state inside a transition would make the
-// DOM-free tier unable to drive it.
-export async function watchdogTick(deps) {
-  const pend = ui.resync;
+// T21 watchdog tick for ONE dropped stream's session: returns T27's verdict;
+// ALL timer state (tries, the netDetach retry POST, the clear on
+// terminal/missing) stays with the timer owner in watch.js (§10.4) — timer
+// state inside a transition would make the DOM-free tier unable to drive it.
+export async function watchdogTick(id, deps) {
+  const pend = ui.resync[id];
   if (!pend || pend.seen) return null;
-  return resyncVerdict(pend.id, false, deps);
+  return resyncVerdict(id, false, deps);
 }
 
 // T32 observe-watch tick (BK-034): the observed run (another device's) gets
@@ -135,8 +140,8 @@ export async function resyncVerdict(id, knownTerminal = false, deps) {
         if (ui.sessionId === id && !deps.isReplaying()) effects.push(["gapFill", id, res.events]);
         // BK-041 G5: the run's CURRENT phase — an observer's row tracks it per tick.
         if (ui.sessionId === id && res.phase) effects.push(["statusEvent", res.phase]);
-        // BK-036 backstop (T33): the screen's run is live — if no source holds
-        // Stop for it (own stream, resync, observation), arm one; the slot
+        // BK-036 backstop (T33): the screen's run is live — if no claim holds
+        // it (own stream, resync, observation), arm one; the slot
         // vouched for the batch, so its run id is the run's.
         effects.push(...observeLive(id, ui.liveSeq[id]?.runId ?? null));
         return { verdict: "live", effects };

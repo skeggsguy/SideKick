@@ -32,16 +32,29 @@ user has reviewed and confirmed.
      schedule_list and check whether the job they configure still exists,
      proposing retirement when it doesn't. Old is a reason to ASK, not proof
      it's wrong — propose, and let the user decide;
-   - miscategorized facts: anything in profile/preference that is really a job
-     rule, procedure, interest, or tool lesson → propose moving it to the right
-     category (profile/preference are injected into every session, so strays
-     there crowd out real identity/behavior facts);
-   - the always-on cap: profile + preference together are injected into every
-     session, but only the top 20 facts (~2400 chars) fit — anything over the
-     cap is SILENTLY never injected. Count the two categories in the listing;
-     if they exceed 20 facts, propose enough recategorizations, merges, and
-     retirements to bring them under, keeping the facts that genuinely earn a
-     place in every session;
+   - miscategorized facts: apply the Recall Trigger test — anything in
+     profile/preference that only matters on a specific topic, workflow, or
+     assignment (LinkedIn rules, homework format, one tool's quirks, hardware
+     builds) belongs in procedure or project (recall-only), NOT profile or
+     preference (which are injected into every session and crowd out real
+     identity/behavior facts);
+   - the always-on cap (BOTH count AND character budget): profile + preference
+     together are injected into every session, capped at 20 facts AND 2400
+     characters total — anything past EITHER cap is SILENTLY never injected
+     (recall's page-1 listing prints a WARNING when overflow occurs). Count
+     BOTH the number of profile/preference facts and their combined characters;
+     if they exceed 20 facts or approach/exceed 2400 chars, propose enough
+     recategorizations, trims, merges, and retirements to bring them cleanly
+     under ~1800 chars, keeping only facts that genuinely earn a place in
+     every session;
+   - bloated facts: flag facts over ~500 chars for distillation into crisp,
+     atomic 1–2 sentence facts (target <= 250 chars; keep load-bearing IDs,
+     URLs, and rules, drop narrative filler). When proposing a merge, distill
+     into a tight summary — never concatenate two long facts into a longer one;
+   - core protection: verified core profile/preference facts should carry
+     `conf 1.00` (pass `core=true` to `remember` in Phase 2 when writing or
+     promoting a confirmed core profile/preference fact) so newer `0.80`
+     background extractions can never evict them;
    - as a secondary signal, the "last recalled" date: a fact recalled
      recently is earning its keep even if old; one saved months ago and
      never recalled since is a stronger retirement candidate. (This field

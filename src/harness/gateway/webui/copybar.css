@@ -1,0 +1,60 @@
+/* BK-056 — the Copy chip renderMd splices over every fenced code block
+   (dom.js wraps each <pre> in .md-code-wrap AFTER DOMPurify). The button is
+   the <pre>'s SIBLING anchored to the wrap, so the pre's overflow-x scroll
+   never carries it away with the code. This file is a transcript surface: it
+   carries NO scroll container and no overflow property of any kind —
+   test_transcript_has_no_vertical_inner_scroller scans it next to chat.css.
+
+   2026-11-21 (the user: the text chip was "awkwardly large … half the size
+   ish, a copy icon … a square outline"): the chip is now ICON-ONLY and
+   32px square — the old 80×44 "Copy"/"Copied" label chip is gone. The 44px
+   iOS tap target still lives on a real box, the transparent button around
+   the chip, sized to hug the wrap's corner so its slop runs over the code
+   (already the chip's) and never steals a tap from content outside the
+   wrap — the old ::after hit-expander reason, kept. */
+
+.md-code-wrap {
+  position: relative; /* anchor only: pre margins collapse through, so block spacing is byte-unchanged */
+  /* The chip's visible square. Icon-only, so it is the SAME width in both
+     ack states (the ack swaps the glyph, never the box). The chip's box AND
+     the code's reserved gutter are sized from this one number. */
+  --md-copy-w: 32px;
+}
+
+/* The chip OVERLAYS the block's top-right corner, so the code must stop short
+   of it: reserve the chip's width + 4px right inset + 4px breathing INSIDE the
+   <pre> (the scroll box), else the last glyphs of a long line sit under the
+   chip. The derivation is the BK-056 measurement, restated for the icon
+   geometry (chip inset moved from the button's right:4px to the chip's
+   margin-right: 4px — same 4px, same math). Measured 2026-11-20 at 390px,
+   WebKit + Chromium (probe on a painted bubble): without a reserved gutter a
+   line that FITS the pre is not scrollable at all (scrollWidth == clientWidth,
+   maxScroll 0), so the covered tail was unreachable — not merely scrolled
+   off; and an overflowing line kept ~61px under the chip even at max scroll.
+   The element type in the selector lifts the rule above chat.css's `.md pre`
+   padding shorthand whatever the order the sheets load in. */
+div.md-code-wrap > pre { padding-right: calc(var(--md-copy-w) + 8px); }
+
+.md-copy {
+  position: absolute; top: 0; right: 0;
+  width: 44px; height: 44px;  /* 44 = iOS tap target on the BOX itself —
+    a ::after hit-expander would steal taps from content outside the wrap;
+    the box is transparent (the chip carries the visuals) and hugs the wrap
+    corner, so the tap slop all lands where the old 80px chip already did */
+  display: inline-flex; align-items: flex-start; justify-content: flex-end;
+  padding: 0; border: 0; background: none;
+  -webkit-tap-highlight-color: transparent;  /* :active below is the tap feedback */
+  cursor: pointer;
+}
+
+.md-copy .md-copy-chip {
+  margin: 4px 4px 0 0;  /* the 4px top/right inset the gutter derivation counts */
+  width: var(--md-copy-w); height: var(--md-copy-w);
+  display: inline-flex; align-items: center; justify-content: center;
+  border: 1px solid var(--border); border-radius: 8px;
+  background: var(--panel); color: var(--dim);
+}
+
+.md-copy svg { display: block; width: 17px; height: 17px; }
+
+.md-copy:active { opacity: .6; }  /* iOS fires :active via follow.js's touchstart on #chat-log */

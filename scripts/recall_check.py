@@ -204,7 +204,7 @@ async def run_check(db: Database, memory: MemoryStore, effort: str, trace: list[
 
 async def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    parser.add_argument("--effort", default="low", choices=["off", "low", "medium", "xhigh"])
+    parser.add_argument("--effort", default="low", choices=["low", "medium", "high", "max"])
     args = parser.parse_args()
     load_dotenv()
     if not os.environ.get("HARNESS_LOCAL_URL"):

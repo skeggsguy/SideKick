@@ -24,22 +24,20 @@ orbctl status        # → Running
 the model on top of that risks swap. Don't start step 2 until the 5 min are up
 (Claude: `sleep 300` with `run_in_background`, or just tell Tom when to continue).
 
-## 2. Local LLM server (Qwen3.8-Flash-Next, llama.cpp fork)
+## 2. Local LLM server (inkling, llama.cpp build)
 
 In its own tmux session, from `~/dev/ai`:
 
 ```bash
 tmux new -s llm      # or attach if it exists
-cd ~/dev/ai && python3.12 runner/serve.py --context 200000
+cd ~/dev/ai && python3.12 runner/library.sh status   # or start; the library opens whatever the switch names (default: flashnext)
 ```
 
-- **Always pass `--context 200000`** (the server rounds it to 200,192). Without it `serve.py` falls
-  back to the benchmark rung's 96K (`-c 98304`), while opencode and sidekick assume 200K: a long
-  session then hits the server's cap and goes silent (finish reason `length`; this happened on
-  2026-10-02 after a reboot). Check: `curl -s 127.0.0.1:8080/slots` shows `n_ctx: 200192`. See
-  `~/dev/ai/PICKUP.md` ("Launch note") for memory notes.
-- Serves `http://127.0.0.1:8080` (= `HARNESS_LOCAL_URL`). Records by default —
-  the server log goes to `~/dev/ai/results/dogfood/server-<date>.log`, not the console.
+- **Always check `n_ctx`** (the server rounds 200000 to 200,192). 200K is what sidekick assumes;
+  a long session past the cap goes silent (finish reason `length`). Check: `curl -s 127.0.0.1:8080/slots`
+  shows `n_ctx: 200192`. See `~/dev/ai/PICKUP.md` ("Launch note") for memory notes.
+- Serves `http://127.0.0.1:8080` (= `HARNESS_LOCAL_URL`). The library records its log to
+  `~/dev/ai/results/`, not the console.
 - It refuses to start if another llama-server is running (one model at a time) —
   never run a benchmark rung alongside it.
 - Ready check: `curl -s 127.0.0.1:8080/health` answers ok. Optional sanity:

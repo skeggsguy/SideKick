@@ -2,18 +2,19 @@
 
    Module map: dom.js (safe-DOM/fetch helpers), state.js (shared mutables),
    transcript.js (render engine — owns ALL render state), approvals.js
-   (cards/modal/history), schedules.js (schedules panel + form),
-   settings.js (memory/connections/tools).
-   This file wires them: tabs, chat send, timezone, boot. The rest lives in
-   picker/theme-toggle/dictation/sessions/runs/push/working/sendmode/events.
+   (cards/modal/history), schedules.js (schedules panel + form), settings.js
+   (memory/connections/tools). This file wires them: tabs, chat send, timezone,
+   boot; the rest is picker/theme-toggle/dictation/sessions/runs/push/etc.
 
    BK-019 (design scratch/plans/bk-019-design.md §5.2): this module is the
    CHAT-SSE ROUTER. The lifecycle decisions live in runstate.js (T01–T15);
    this file calls the named transition, dispatches the returned effects on
    CHAT_FX below, and keeps what is NOT run-lifecycle: the fetch/stream
-   plumbing, the per-stream ctx (started — §10.1), the stall detector, the
-   sink-side dedupe MARK for the bookkeeping types the transitions route by
-   name, and the working indicator (T24 rules stay with working.js).
+   plumbing, the per-stream ctx (its turn, started — §10.1, its working
+   flag), the stall detector, the sink-side dedupe MARK for the bookkeeping
+   types the transitions route by name, and the working indicator (T24 rules
+   stay with working.js). multi-chat-stop: several streams run at once, each
+   with its OWN ctx and turn — nothing here is a page-wide "the" stream.
 
    Security invariant (see dom.js): untrusted content reaches the DOM only via
    textContent or renderMd (marked → DOMPurify). */
@@ -30,26 +31,29 @@ import { initAttach, attachBusy, attachmentsReady, clearAttachments } from "./at
 import { initLightbox } from "./lightbox.js";
 import {
   applyEvent as statusEvent, phase as statusPhase, setLane as statusLane,
-  start as statusStart, stop as statusStop, warn as statusWarn, join as statusJoin,
+  start as statusStart, stop as statusStop, warn as statusWarn, join as statusJoin, stopRefused,
 } from "./status.js";
 import { loadApprovals, loadApprovalsHistory, pollApprovalsSoon } from "./approvals.js";
 import { loadConnections, loadContacts, loadMemory, loadTools } from "./settings.js";
 import { loadTriggers, wireScheduleForm } from "./schedules.js";
-import { chatChoice } from "./picker.js";
+import { chatChoice, wirePicker } from "./picker.js";
 import "./theme-toggle.js";
 import { initDictation } from "./dictation.js";
 import { fetchSession, lastChatId, loadSessions, openSession, rememberLastChat, sessionIdFromHash, showNewChatOption } from "./sessions.js";
 import { loadRuns } from "./runs.js";
 import { alreadyPainted, markPainted, paintGapFill } from "./replay.js";
-import { setSendMode } from "./sendmode.js";
+import { labelHeals, setSendMode } from "./sendmode.js";
 import { bumpWork, markChatWork, stopChatWork, workOn } from "./working.js";
 import "./push.js";
 import { armDetachWatchdog, armObserveWatch, armRecoverDebug } from "./events.js";
+import { copyButton } from "./trace_copy.js";
+import { wireCodeCopy } from "./codecopy.js";
 import {
-  applyEffects, latched, paintChat, runError, runFinish, runStopped, screenLeave,
+  applyEffects, openTurn, paintChat, runError, runFinish, runStopped, screenLeave,
   sendFailed, sendRejected, sessionAnnounce, socketDied, stopRequest, streamEndSilent,
   submit, titleSeen, turnComplete,
 } from "./runstate.js";
+import { composerMode, latched } from "./runclaims.js";
 import { createCapture } from "./trace.js"; // BK-023: the recovery capture's formatter
 
 /* ---- top-level tabs ---- */
@@ -116,6 +120,8 @@ autosizeInput(); // size bfcache-restored drafts at boot
 initDictation(autosizeInput);
 initAttach();
 initLightbox();
+wireCodeCopy(); // BK-056: the delegated Copy-button handler (renderMd splices the buttons)
+wirePicker(); // the effort picker: saved pick, else /api/health's chat_effort
 
 // BK-019 fx dictionary (design §5.1) bound for the chat-SSE transport. The
 // map is TOTAL: every token runstate's table can emit is bound here,
@@ -149,9 +155,9 @@ const CHAT_FX = {
     if (o) o.textContent = title;
   },
   pickerOpenNew: showNewChatOption,
-  netStop: (id) => api(`/api/chat/${id}/stop`, { method: "POST" }).catch(() => {}),
+  netStop: (id) => api(`/api/chat/${id}/stop`, { method: "POST" }).catch(stopRefused),
   netDetach: (id) => api(`/api/chat/${id}/detach`, { method: "POST" }).catch(() => {}),
-  armWatchdog: () => armDetachWatchdog(),
+  armWatchdog: (id) => armDetachWatchdog(id),
   observeWatch: () => armObserveWatch(), // BK-034 (events.js owns the bags)
   pollApprovalsSoon,
 };
@@ -167,18 +173,23 @@ const CHAT_DEPS = { alreadyPainted, markPainted, isReplaying };
 const BOOKKEEPING = { title: 1, turn_complete: 1, done: 1, stopped: 1, error: 1 };
 
 const sendBtn = $("#chat-send");
+// Both gates read the SCREEN's claims (composerMode; a run in another chat
+// neither blocks a send here nor is reached by this Stop — multi-chat-stop),
+// after labelHeals (sendmode.js) fixes a label that disagrees with them.
 sendBtn.addEventListener("click", (e) => {
-  if (sendBtn.dataset.mode !== "stop") return; // normal Send: let it submit
+  if (labelHeals(e, composerMode())) return;
+  if (composerMode() !== "stop") return; // normal Send: let it submit
   e.preventDefault(); // Stop mode: cancel the form submission
   // T04: no UI change here — the terminal event (`stopped`, or `done` if the
   // stop raced the answer) arrives on the stream and drives the state change.
-  // The target is the live turn, falling back to the detached run (stopTarget).
+  // The target is the ON-SCREEN chat's run (stopTarget), whichever source.
   applyEffects(stopRequest(), CHAT_FX);
 });
 
 $("#chat-form").addEventListener("submit", async (e) => {
   e.preventDefault();
-  if (sendBtn.dataset.mode === "stop") return; // a turn is live — Enter is not a second send
+  if (labelHeals(e, composerMode())) return;
+  if (composerMode() === "stop") return; // this chat has a live run — Enter is not a second send
   if (attachBusy()) return; // a photo is still uploading — 📎 shows the pending state
   const text = $("#chat-input").value.trim();
   const atts = attachmentsReady(); // [{id, mime, url}] of finished uploads
@@ -186,17 +197,22 @@ $("#chat-form").addEventListener("submit", async (e) => {
   $("#chat-input").value = "";
   autosizeInput(); // back to rest height
   clearAttachments(); // chips done: the bubble shows the thumbs, previews revoked
-  const choice = chatChoice(); // {effort} local lane, {model:"sonnet"} cloud
-  // T01: arms ui.liveTurn and returns composer-stop + lane + row-start + the
-  // user bubble. (The working indicator is a router duty, not an effect.)
-  applyEffects(submit(text, atts, choice.model), CHAT_FX);
+  const choice = chatChoice(); // {effort} local, {model:"sonnet"} cloud, {} = server's chat area
+  // Per-request stream context: this stream's OWN turn (T01 arms it in
+  // ui.liveTurns — the for-good latch rides turn.detached, D3, T03), the
+  // session it renders into, whether the server confirmed the run started
+  // (§10.1 — that flag is the transport's, never derivable from the fields),
+  // and its working-indicator flag (working.js).
+  const ctx = { turn: openTurn(), session: ui.sessionId, started: false, work: false };
+  // T01: composer-stop + lane + row-start + the user bubble. (The working
+  // indicator is a router duty, not an effect.) A renderer throw must not
+  // leak the turn (its chat would read Stop until reload — D5): retire, rethrow.
+  try { applyEffects(submit(text, atts, choice.model), CHAT_FX); } catch (err) {
+    applyEffects(sendFailed(ctx.turn, `send failed: ${err.message}`, false), CHAT_FX);
+    throw err;
+  }
   workOn();
-  markChatWork();
-  // Per-request stream context: which session this stream renders into, and
-  // whether the server confirmed the run started (§10.1 — that flag is the
-  // transport's, never derivable from the fields). The for-good stream latch
-  // is NOT here: it rides ui.liveTurn.detached (D3, T03), one copy per turn.
-  const ctx = { session: ui.sessionId, started: false };
+  markChatWork(ctx);
   // Stall detector: with pings every 15 s, 45 s of zero bytes means a
   // half-open socket (the reader would wait forever) — abort into the drop
   // path below, which keeps the run alive and arms the recovery.
@@ -219,9 +235,9 @@ $("#chat-form").addEventListener("submit", async (e) => {
       // e.g. 409 while a previous (detached) turn is still running — the
       // JSON body would otherwise be swallowed by the SSE framing below.
       const detail = (await resp.json().catch(() => null))?.detail;
-      // T12 (D5): clears the armed-but-never-started turn; the composer goes
-      // back to stop only when a DIFFERENT run's resync still needs Stop.
-      applyEffects(sendRejected(detail || `request failed: ${resp.status}`), CHAT_FX);
+      // T12 (D5): retires this stream's never-started turn; the detail (e.g.
+      // the chat cap's "3 chats are already running …") shows verbatim.
+      applyEffects(sendRejected(ctx.turn, detail || `request failed: ${resp.status}`), CHAT_FX);
       return;
     }
     const reader = resp.body.getReader();
@@ -240,28 +256,28 @@ $("#chat-form").addEventListener("submit", async (e) => {
         if (line.startsWith("data: ")) handleChatEvent(JSON.parse(line.slice(6)), ctx);
       }
     }
-    // T14: stream closed without a terminal event. Field-gated (liveTurn ∧
-    // ¬resync); after a terminal event liveTurn is already null → no-op.
+    // T14: stream closed without a terminal event. Field-gated (this turn
+    // live ∧ no resync for it); after a terminal it is retired → no-op.
     // BK-036: once the run STARTED a clean end is not proof it ended (iOS / a
     // proxy can close the stream error-free while the run goes on detached),
     // so T14 arms the resync exactly as T15 does and /live decides.
     endBreadcrumb("eof", ctx);
-    applyEffects(streamEndSilent(ctx.session, ctx.started), CHAT_FX);
+    applyEffects(streamEndSilent(ctx.turn, ctx.started), CHAT_FX);
   } catch (err) {
     // Transport death. T15 first: AFTER the run started (ctx.started) the
     // server may NOT notice — a silently-vanished network leaves a zombie
     // stream that heartbeats into the void — so arm resync (Stop stays
-    // armed, liveTurn KEPT), tell it to reroute the turn's events to
+    // armed, the turn KEPT), tell it to reroute the turn's events to
     // /api/events, and re-arm the detach POST's watchdog (that POST can die
     // in the same outage). THE resync (runstate T27, driven by events.js)
     // picks it back up — a recoverable state, not an error line. T13 (death
     // before `session`): an error line, and D5 clears the never-started turn.
     endBreadcrumb("error:" + (err && err.name), ctx);
     applyEffects(socketDied(ctx.session, ctx.started)
-      || sendFailed(`request failed: ${err.message}`, ctx.started), CHAT_FX);
+      || sendFailed(ctx.turn, `request failed: ${err.message}`, ctx.started), CHAT_FX);
   } finally {
     clearInterval(stall);
-    stopChatWork();
+    stopChatWork(ctx);
     loadSessions();
     loadApprovals();
   }
@@ -280,19 +296,19 @@ function endBreadcrumb(how, ctx) {
 // that belongs to whatever session is on screen (transcript.js owns it; the
 // segment boundary goes through closeSegments()). The turn persists
 // server-side; renderSession replays it on reopen. The latch itself is
-// runstate's (T03, ui.liveTurn.detached — D3), read here through latched().
+// runstate's (T03, ctx.turn.detached — D3), read here through latched().
 function handleChatEvent(ev, ctx) {
   // T03, before every event (as today's divergence check): the user switched
   // sessions — the stream no longer owns the screen OR the status row (the
   // visible session's own events drive it).
-  applyEffects(screenLeave(), CHAT_FX);
+  applyEffects(screenLeave(ctx.turn), CHAT_FX);
   if (ev.type === "session") {
     ctx.session = ev.session_id;
     ctx.started = true; // server confirmed the run — a later transport death is non-terminal
-    // T02: liveTurn.session updates UNCONDITIONALLY (§10.2 — a switch between
+    // T02: turn.session updates UNCONDITIONALLY (§10.2 — a switch between
     // submit and this frame must not strand the turn's Stop/recovery); the
     // screen/picker writes ride the effect, only while the screen owns.
-    applyEffects(sessionAnnounce(ev), CHAT_FX);
+    applyEffects(sessionAnnounce(ev, ctx.turn), CHAT_FX);
     return;
   }
   // Step-6 watermark on the chat-SSE sink (the server stamps these too):
@@ -302,13 +318,13 @@ function handleChatEvent(ev, ctx) {
   // session's DOM is gone; reopening re-renders and re-primes the slot. The
   // content tail's gate lives INSIDE T05 (paintChat); the name-routed types
   // are claimed here because their transitions return before the tail.
-  if (BOOKKEEPING[ev.type] && !latched()) {
+  if (BOOKKEEPING[ev.type] && !latched(ctx.turn)) {
     if (alreadyPainted(ctx.session, ev)) return;
     markPainted(ctx.session, ev);
   }
   if (ev.type === "turn_complete") {  // answer landed; naming may still run
-    stopChatWork(); // the working indicator: a router duty (T24 set)
-    applyEffects(turnComplete(ev), CHAT_FX); // T08
+    stopChatWork(ctx); // the working indicator: a router duty (T24 set)
+    applyEffects(turnComplete(ev, ctx.turn), CHAT_FX); // T08
     return;
   }
   if (ev.type === "title") {
@@ -318,10 +334,10 @@ function handleChatEvent(ev, ctx) {
     applyEffects(titleSeen(ev, ctx.session), CHAT_FX); // T07
     return;
   }
-  if (ev.type === "done") { applyEffects(runFinish(ev), CHAT_FX); return; }     // T09
-  if (ev.type === "stopped") { applyEffects(runStopped(ev), CHAT_FX); return; } // T10
-  if (ev.type === "error") { applyEffects(runError(ev), CHAT_FX); return; }     // T11
-  applyEffects(paintChat(ev, ctx.session, CHAT_DEPS), CHAT_FX); // T05 tail
+  if (ev.type === "done") { applyEffects(runFinish(ev, ctx.turn), CHAT_FX); return; }     // T09
+  if (ev.type === "stopped") { applyEffects(runStopped(ev, ctx.turn), CHAT_FX); return; } // T10
+  if (ev.type === "error") { applyEffects(runError(ev, ctx.turn), CHAT_FX); return; }     // T11
+  applyEffects(paintChat(ev, ctx.turn, CHAT_DEPS), CHAT_FX); // T05 tail
 }
 
 /* ---- client timezone ---- */
@@ -392,6 +408,7 @@ if (armRecoverDebug()) {
   const cap = createCapture();
   setInterval(() => {
     const pre = armRecoverDebug(); // re-ensure (the log wipe re-creates the pre)
+    if (pre) copyButton(pre); // the Copy button survives the same wipe
     const L = window.__sk._thinkLog;
     if (!pre || !L) return;
     const fresh = L.splice(0); // drain; the tlog guard sees the empty array, not a missing one

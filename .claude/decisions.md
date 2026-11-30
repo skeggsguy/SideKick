@@ -7,65 +7,185 @@ Full text of shortened entries: .claude/learnings-archive.md (grep the date).
 
 Format: `YYYY-MM-DD — decision — why`
 
-- 2026-11-01 — README is a **runnable project that is also a showcase** (Flash-Next structure: promise line, measured
-  headline numbers, feature sections, quick start, settings table) — rejected keeping the "published personal system,
-  not a product" stance: the system is now runnable, and one honest "what it really takes" paragraph covers the cost.
-- 2026-11-01 — SUPERSEDED same day (owner's call: a headline-numbers section read as a stats dump; volume counts now live in
-  Dogfooded on, and costs are a simple $0 local / ~US$10–20 a month Sonnet guide). Was: README headline numbers are **real usage from the runs table** (cloud era vs local era, spend as a
-  guide) — rejected approval-prediction accuracy: 82.3% loses to the 95.4% always-approve baseline on the same 570 rows.
+- 2026-11-25 — chat auto-naming starts at on_answer_complete (Stop/error: run()'s finally) and `done` never waits on it;
+  a late title rides /api/events — rejected run-start naming (supersedes its "title while the answer streams"): on the
+  utility lane it shares the GPU with the first prefill (TTFT ~570 → ~410 tok/s, user's key moment).
+- 2026-11-24 — utility-lane calls THINK at effort.json `areas.utility` (low; a fifth area) with ONE 1,000-token reply cap
+  per call — user's call, replacing thinking-off (zero `thinking_budget_tokens` + `reasoning_budget_message`): the model's
+  normal path over a server-specific trick. Cost: triage ~7 s vs 1.8 s; extraction used 475/1000 (a fact-heavy turn can
+  hit the cap → None, traced). The chat status row drops the narrower utility slot (`model_status.people_slots`, by n_ctx).
+
+- 2026-11-24 — utilities (triage, prediction, titles, extraction) pick ONE backend via `HARNESS_UTILITY=server|apple`
+  (default server; replaces `HARNESS_APPLE_FM=off`), built by one factory; no fallback — the chosen one down = utilities
+  down. Server = a new thin client on :8080 `/v1/chat/completions` with `X-Lane: utility`, thinking off, json_schema
+  output. Rejected reusing AnthropicProvider (agent-turn machinery, no classify/title, unconstrained output), a
+  config-file key (lane availability is a host fact) and a web toggle (YAGNI). Why: a local model with enough context,
+  and calls verifiably on our own box.
+- 2026-11-24 — ONE shared extraction transcript cap, 40k chars/side, whichever backend — user's call, accepting that
+  on `apple` a LONG turn (~>20k chars all told) overflows Apple FM's 8k window, the halved retry too, and extraction
+  fails for it (short turns still fit — corrected from "every turn" after the build); documented in the README. Rejected a per-backend `transcript_chars` (below) — server is the backend in use; Apple FM is a reserve.
+- 2026-11-24 — *Superseded same day (user chose one shared cap):* the extraction cap DECLARED BY THE BACKEND
+  (`transcript_chars`: server 40k, Apple FM 4k).
+
+- 2026-11-24 — effort is FOUR levels (low/medium/high/max; inkling max→xhigh 0.99, qwen high→high, max→xhigh) with
+  per-AREA defaults (chat/cron/watch/compaction — NO catch-all: a caller that names no area raises) in the same config
+  file as the per-model maps; areas speak the harness levels, never per-model. HARNESS_EFFORT and HARNESS_MAX_TOKENS
+  retired (thinking_budget 50k in the config; compaction at 130k, leaving ~10k slack in inkling's 200k slot). Rejected per-model area defaults (the model map already
+  translates) and env vars per area (.env is host/secrets, not shareable config). Reverses 2026-11-21's three levels:
+  its 'xhigh needs per-model translation anyway' objection is answered by effort_levels.json.
+- 2026-11-23 — concurrent turns' status rows share ONE `SlotClaims` registry (model_status.py; chats + bg runs): armed
+  watchers match, in send order, the newest unclaimed PREFILLING slots above their baselines; claims drop on a llama
+  restart (id_task resets). Rejected a per-watcher rule (every simultaneous chat read the newest slot — measured 13
+  wrong of 25) and a pre-send /slots prime (/slots blocks to the batch boundary, ~10 s under prefill).
+- 2026-11-23 — the composer is SCREEN-scoped; Stop never targets an off-screen run (`runclaims.js`: `composerMode()` =
+  Stop iff a turn/resync/observed/bg claim names `ui.sessionId`; `stopTarget()` = the screen's id or null) — rejected
+  the page-wide hold + BK-057's quiet-screen chain: a stream left mid-run kept Stop everywhere, swallowed chat B's
+  send, and B's Stop stopped A. An off-screen run is stopped by opening its chat. Pinned in runstate.test.js.
+- 2026-11-23 — the composer RESTATES exactly when a transition changes a claim on the screen's session, plus
+  observe.js `screenEnter` on every screen change (wizard-endorsed) — rejected restate-on-every-transition: an
+  off-screen stream's terminals would write onto a screen they don't own (jsunit pins `[]` for them). The cost, a
+  missed restate = a lying label, is netted by sendmode.js `labelHeals` on both gates (source-pinned, test_conventions).
+- 2026-11-23 — chats get a GLOBAL cap, `HARNESS_MAX_CHATS` (default 3; `Gateway.busy_reason`, after the per-session
+  reasons) — 3 chats + the orchestrator's 2 bg runs = inkling's 5 slots at -np 5 (on fewer slots a chat waits, status row busy); the 4th
+  send 409s naming the cap, never queues. Sonnet chats COUNT (simplest; the cap bounds RAM/tool load too) — rejected
+  a local-only count. Bg runs never count (the orchestrator caps its own). The client shows the 409 copy verbatim
+  (T12). Pinned in tests/test_chat_cap.py.
+- 2026-11-21 — *Superseded 2026-11-24 (four levels, per-area defaults in config):* effort is now three levels (low/medium/high), no more off: the UI/picker/HARNESS_EFFORT speak low/medium/high and each served model's template vocabulary is mapped through effort_levels.json (efforts.py — one entry per model, added when a model is); rejected keeping four levels (xhigh needed per-model translation anyway) and a per-call config (the mapping belongs with the provider, not the picker).
+
+- 2026-11-21 — memory extraction runs OFF the run's critical path (`MemoryExtractor.schedule()`: own task, kept
+  ref, surfaced done-callback) — the 2026-11-20 stall had `done` and the composer's Send waiting 2 min 16 s on
+  best-effort tail work; rejected a 30 s await bound (dead Stop button every turn) and cancelling the tail on
+  Stop ("a titled chat beats a stopped one"). Pinned by test_run_turn_does_not_wait_for_memory_extraction.
+- 2026-11-21 — a refused Stop press SPEAKS: netStop's catch → the status row ("Finishing up…" on 409, "Nothing
+  to stop" on 404; labels.refusalLabel) — the 409/404 landed in `.catch(() => {})` and the press looked broken;
+  rejected a composer hand-back on 404 (runstate stays the one lifecycle writer) and swallowing + retrying.
+- 2026-11-21 — Apple FM extraction is BOUNDED: the reply is capped at RESPONSE_RESERVE
+  (GenerationOptions.maximum_response_tokens — the pre-check's reserve becomes a real guarantee), 30 s timeout,
+  ONE halved-transcript retry on a context overflow (the schema's tokens escape the pre-check); rejected a
+  shrink-only retry (the 2026-11-20 runaway was reply-side) and no cap (malformed output accepted: best-effort).
+
+- 2026-11-21 — the code-block Copy button is an icon-only 32px chip in a transparent 44×44 tap box, ack = glyph swap
+  (check mark, never a box change) — half the old 80×44 text chip's bulk (user: "awkwardly large"); rejected
+  shrinking the tap target with the chip (iOS HIG 44pt) and a ::after hit-expander (steals taps from outside the
+  wrap). Geometry + rationale in copybar.css's header and test_copy_chip_reserves_a_gutter….
+- 2026-11-21 — BK-057: scheduled runs ARE user-stoppable — the composer's Stop arms for a background run on
+  screen (`bgLive`, route 202 via `background_runs`, row `cancelled`); rejected declaring them un-stoppable
+  (criterion-5) and shell-only kill — the bg stop strands nothing a chat Stop wouldn't. See learnings 2026-11-21.
+- 2026-11-21 — BK-057: with two runs live the Stop button names the run ON SCREEN — `stopTarget()`: any claim
+  on `ui.sessionId` (incl. a bg mark) outranks the off-screen chain (quiet screen: liveTurn › resync › observed).
+  Rejected chain-order-first: it stops an off-screen run while the visible one keeps the model slot. See learnings 2026-11-21.
+  SUPERSEDED 2026-11-23 (quiet-screen clause): with several chats live the chain stopped the run you meant to keep —
+  a quiet screen now reads Send and stops nothing (screen-scoped composer, above).
+- 2026-11-21 — BK-057: a `live:null` join with no bg mark now RESTATES Send (was silent) — the only transition
+  that frees the button after a stale bg mark heals (T34); rejected silence: the screen sits on Stop for a dead
+  run until reload. One BK-034 join expectation updated. See learnings 2026-11-21.
+- 2026-11-20 — Sidekick's chat-filing context blowout is fixed by a **cheap-path runbook in `scratch/backlog/README.md` +
+  the `<!-- LOG-END -->` sentinel** — rejected per-item files, a `backlog_add` tool, and Google Tasks: the board job
+  is capture-only and the README hook suffices; heavier fixes stay the named escalation. See learnings 2026-11-20.
+- 2026-11-20 — BK-058: an egress-budget approval grants **the next block of `egress_budget` calls** (asks again at
+  80, 120…), "yes"/"always" alike — rejected clearing the whole turn and never prompting: both dissolve the
+  40-call chunked-exfil bound. Only the volume gate widens — never `secret_read`/`internal_probe`/`new_destination`.
+  See learnings 2026-11-20.
+- 2026-11-20 — the ?recoverdebug capture's Copy button lives in a new `trace_copy.js`, re-ensured per-tick by
+  app.js's 2 s pump — rejected events.js (419/420 under the LOC cap) and trace.js (its pure/jsunit contract),
+  and rejected a trace-upload endpoint (new ingest surface for what a paste already moves).
+- 2026-11-20 — BK-056's Copy chip reserves a **horizontal gutter** (`--md-copy-w` + `padding-right`, chip
+  `min-width`) — rejected a reserved bar above each block (~40 px vertical; `deltaH = 0` holds without it) and
+  leaving the overlap: on a fitting line covered glyphs were unreachable, not unscrolled. See learnings 2026-11-20.
+- 2026-11-20 — BK-056 **duplicates `trace_copy.js`'s clipboard dance** rather than sharing a helper —
+  rejected refactoring another session's unreviewed module mid-run and importing it (it drags `trace.js` +
+  `ui` state into the transcript path); a shared `clipboard.js` is the named follow-up.
+- 2026-11-20 — BK-056 device proof runs in **Xcode's iOS simulator** (real WebKit, Safari + Add-to-Home-Screen
+  PWA) driven by computer-use — rejected deferring criterion 2 to a Tom device run as the only proof (the
+  simulator reproduces the WebKit clipboard path; only the real-phone Tailscale hop stays a spot-check).
+- 2026-11-20 — BK-056's Copy button rides **renderMd's post-sanitize splice** (the `.md-table-wrap` precedent) —
+  rejected a marked-renderer wrap (pre-sanitize, untrusted-adjacent) and an after-the-fact DOM pass (serialization
+  mismatch makes BK-028's morph tear the button out every frame). See learnings 2026-11-20.
+- 2026-11-20 — BK-056 copies **the fence content verbatim** (`textContent` minus exactly marked's one trailing
+  newline), morph-updated while streaming — rejected raw textContent (invisible trailing-newline drift) and
+  hide-until-settle (plumbs settle-state in for a rare tap). See learnings 2026-11-20.
+- 2026-11-18 — `calculator` is **always-on**, not grouped (overriding `docs/adding-a-tool.md`) — grouped costs 2
+  round trips per sum and the tool exists to be instant; the 200-prompt-token tripwire (measured 188) is the only
+  agreed route to grouping. Pinned by `test_calculator_is_always_on_not_grouped`. See learnings 2026-11-18.
+- 2026-11-17 — A read-only `calculator` tool: safe parse-tree arithmetic (`+ - * / // % **`, parens, sqrt/round/
+  min/max) + list stats, NEVER `eval()` — rejected `sandbox_run` (MUTATING_LOCAL + Docker + group round trips;
+  unreachable from restricted runs): the local Qwen is the arithmetic-weak model `convert_time` already covers.
+  See learnings 2026-11-17.
+- 2026-11-16 — BK-055: the writing row's space **opens and closes with the run, ANIMATED** (BK-030 accordion at
+  `--cs-dur`; wheel-parked readers held by `holdShrink`) — *SUPERSEDED same day:* was "save the space" (`0c64afe`,
+  the strip read as a gap); both reject keepRead's gap restore (it MOVES the top). See learnings 2026-11-16.
+- 2026-11-15 — BK-052: a bad-link upload keeps its chip, retries once at 3 s, aborts at **150 s per POST
+  attempt, re-armed per attempt** — rejected 60 s (slow3g × 4 MB lands in 85.6 s; 120 s lost to 123.37 s) and
+  client-side compression (rewrites what the server dedupes on). Hostage ≈ 2 × 150 + 3 s ≈ 303 s. §6/§8.
+  See learnings 2026-11-15.
+- 2026-11-15 — BK-053: raised budgets (connect 2.0 → 8.0 s, total 25 s) **plus ONE backoff retry of the whole
+  geocode+forecast attempt** — rejected a second source (YAGNI: the edge self-healed in 31 min) and editing the
+  live briefing prompt (an inline trigger prompt holds its only copy). See learnings 2026-11-15.
+- 2026-11-15 — BK-054: **raise RLIMIT_NOFILE best-effort at startup** and reap CONNECT tunnels idle 120 s —
+  rejected a concurrency cap: it throttles browsing to fix launchd's 256 ceiling where the healthy set is ~40 FDs;
+  the cap stays the escape hatch if EMFILE recurs. See learnings 2026-11-15.
+- 2026-11-02 — BK-016: the tools-row fix is **a real `flex-basis` on `.tool-meta` (240px) + row wrap inside a
+  `≤600px` gate (shape A)**, not a side-share budget (B starves the always-ask label to ~58 px ≈ min-content);
+  BK-043's tablet decision must keep wrap+basis together below 600. See learnings 2026-11-02.
+- 2026-11-02 — BK-020: a source pin retires only into a jsunit check that goes RED under a module mutation, never
+  because the module "executes in the tier" — rejected the execution bar after three silent greens; partial
+  coverage demotes to a GAP. See learnings 2026-11-02.
+- 2026-11-01 — README is a **runnable project that is also a showcase** (Flash-Next structure) — rejected keeping
+  the "published personal system, not a product" stance: the system is now runnable, and one honest "what it
+  really takes" paragraph covers the cost. See learnings 2026-11-01.
+- 2026-11-01 — SUPERSEDED same day (owner's call: a headline-numbers section read as a stats dump; counts moved to
+  Dogfooded-on, costs to $0 local / ~US$10–20 a month Sonnet): was README headline numbers from the runs table —
+  rejected approval-prediction accuracy (82.3% loses to the 95.4% always-approve baseline). See learnings 2026-11-01.
 - 2026-11-01 — The README names the **concrete dogfooding workflows** (property watch, restaurant booking, holidays,
   document batches) — rejected generic phrasing: owner's call, not sensitive, and it brings the project to life.
 - 2026-11-01 — The owner's display name comes from **`HARNESS_USER_NAME` in .env** (greeting + system prompt; unset =
   no name) — rejected a web-UI setting: a single-user value read at startup needs no UI or storage.
 
-- 2026-11-01 — BK-024: reopening your own chat mid-run **un-latches the stream** (runstate T35 `reopenResume` at
-  renderSession entry; supersedes BK-019 D9's for-good paint freeze) — rejected an explicit "run in flight elsewhere"
-  state: the join + buffered flush already dedupe a mid-run open, so streaming on costs one guarded write, not a new UI state.
+- 2026-11-01 — BK-024: reopening your own chat mid-run **un-latches the stream** (runstate T35 `reopenResume`;
+  supersedes BK-019 D9's paint freeze) — rejected an explicit "run in flight elsewhere" state: the join + buffered
+  flush already dedupe a mid-run open. See learnings 2026-11-01.
 - 2026-11-01 — BK-015: phone md-table sizing is **cell-level word sizing + a `min-width: 3em` column floor
   (variant B), not `table-layout: fixed` equal columns (A)** — measured 390px: A crushed the Item column
   190→90.3 px; B's floor is honoured in BOTH engines (0 COLLAPSE, docSW==390).
-- 2026-10-31 — BK-031: "Show less" holds **its own button** under the finger (follow.js `keepAt`: scrollTop −= the
-  shrink, never a clamp) while "Show all" keeps scrollTop (keepRead) — rejected keepRead for both (the button jumps by
-  the shrink, 634 px in toggles.py --red=keepat) and an animated toggle (holding the button per frame is BK-030's rejected compensation).
+- 2026-10-31 — BK-031: "Show less" holds **its own button** under the finger (follow.js `keepAt`: scrollTop −=
+  the shrink, never a clamp) while "Show all" keeps scrollTop (keepRead) — rejected keepRead for both (the button
+  jumps 634 px) and an animated toggle. See learnings 2026-10-31.
 - 2026-10-31 — BK-030: an UNPINNED reader's animated accordion close holds its header by **bottom slack** (follow.js
-  `holdShrink`: the clamp deficit reserved as `#chat-log` padding before the close, only ever trimmed after, dropped on
-  re-pin) — rejected per-frame scrollTop compensation (no write can exceed maxTop: the clamp IS the move), animating
-  only non-clamping closes (the clamping ones still jump) and transform/clip (layout height still drops, one frame).
-- 2026-10-31 — BK-036: a chat stream that ends **cleanly after the run started is T15, not T14's "agentd restarted"** —
-  resync armed, Stop kept, /live decides (a real restart answers inactive → heal + Send); plus T33: a T27 live gap-fill for
-  the screen arms Stop when nothing holds it. Rejected keeping T14's hand-back (dropped the sender's Stop for a whole tool call).
-- 2026-10-31 — BK-029: **any press in `#chat-log` unpins** — touchstart (2026-10-13's rule, reaffirmed by the user) plus mouse/pen
-  pointerdown, a bare tap included; D1: opening a pill/thinking body mid-run pauses too (`readerOpened`, the keyboard's path).
-  Rejected tap-hold + 10 px slop (built, then reversed): the user wants control — touching the transcript means "stop moving".
-- 2026-10-31 — BK-037: confabulated routify/OSS relay hosts are blocked **host-anchored — one regex, two call sites**
-  (`_netguard.is_confabulated_host`: `check_target` before DNS + `egress_proxy.target_addresses` before connect, because
-  Chrome follows redirects past the tool-side check). Rejected scanning call arguments / whole URLs (over-fires on prose —
-  upstream removed its bare-token rule for exactly that) and the `/etc/hosts` sinkhole (a network error, not a directive).
-- 2026-10-31 — BK-037: the relay refusal is a **directive-shaped tool result** (`RefusedConfabulated(Refused)`, audit
-  `is_error=0`), never `RefusedInternal`. Rejected the egress taint (29 dials carried no user data; the taint is the
-  attack-in-progress signal) and rejected raising out of `tool.run` for `is_error=True` (six files of churn; the audit
-  `result_digest` is what the criterion requires).
-- 2026-10-30 — BK-023: the `?recoverdebug` capture **collapses no-op `endThinking` runs at render** (key = name + state +
-  rendered frames → one `first-last … ×N` line, merged across the 2 s pump drains) — rejected dropping them at the `tlog`
-  push: the raw `_thinkLog` keeps every entry (probe G counts raw start/end entries, and a no-op close's stack names its
-  caller). Capture line ordinals went with it; the leading stamp is the position marker. See learnings 2026-10-30.
-- 2026-10-30 — BK-023: trace entries carry **event time stamped AT PUSH as `e[3]`**, the stack held at index 2 with an
-  explicit `null` pad — rejected drain-time stamps (a 2 s drain cannot separate a paced stream from a catch-up burst,
-  which is the criterion) and reordering the tuple (`probe.js` and the capture read `e[0..2]` positionally). See learnings 2026-10-30.
+  `holdShrink`: the clamp deficit reserved as padding before the close, trimmed only after) — rejected per-frame
+  scrollTop compensation (the clamp IS the move) and transform/clip (layout height still drops). See learnings 2026-10-31.
+- 2026-10-31 — BK-036: a chat stream that ends **cleanly after the run started is T15, not T14's "agentd
+  restarted"** — resync armed, Stop kept, /live decides; plus T33: a T27 gap-fill arms Stop when nothing holds it.
+  Rejected keeping T14's hand-back (dropped the sender's Stop for a whole tool call). See learnings 2026-10-31.
+- 2026-10-31 — BK-029: **any press in `#chat-log` unpins** — touchstart (reaffirmed by the user) plus mouse/pen
+  pointerdown, bare taps included; a mid-run pill/thinking open pauses too. Rejected tap-hold + 10 px slop (built,
+  then reversed): touching the transcript means "stop moving". See learnings 2026-10-31.
+- 2026-10-31 — BK-037: confabulated routify/OSS relay hosts are blocked **host-anchored — one regex, two call
+  sites** (`check_target` before DNS + `egress_proxy.target_addresses` before connect) — rejected scanning call
+  arguments/whole URLs (over-fires on prose) and the `/etc/hosts` sinkhole (a network error, not a directive).
+  See learnings 2026-10-31.
+- 2026-10-31 — BK-037: the relay refusal is a **directive-shaped tool result** (`RefusedConfabulated(Refused)`,
+  audit `is_error=0`), never `RefusedInternal` — rejected the egress taint (29 dials carried no user data) and
+  raising for `is_error=True` (six files of churn). See learnings 2026-10-31.
+- 2026-10-30 — BK-023: the `?recoverdebug` capture **collapses no-op `endThinking` runs at render** (key = name +
+  state + rendered frames → one `first-last … ×N` line) — rejected dropping them at the `tlog` push: the raw
+  `_thinkLog` keeps every entry (probe G counts raw ones). See learnings 2026-10-30.
+- 2026-10-30 — BK-023: trace entries carry **event time stamped AT PUSH as `e[3]`**, stack at index 2 with an
+  explicit `null` pad — rejected drain-time stamps (a 2 s drain cannot separate pacing from a catch-up burst) and
+  reordering the tuple (`probe.js`/the capture read `e[0..2]` positionally). See learnings 2026-10-30.
 - 2026-10-30 — gotchas.md stays **one file**; the cutback evicts by kind (dead decisions, test-guarded gotchas) —
 
   rejected splitting gotchas into per-area files loaded on demand (Tom's call: a trap met outside its area would be out of view).
 - 2026-10-30 — BK-022's on-device recovery trace arms from a **second manifest's `start_url` (`/?recoverdebug=1`)** behind
   a static launcher page — rejected a stored/tab-set flag: Home-Screen apps are storage-isolated from Safari (webkit 181849).
-- 2026-10-30 — BK-019: the chat-run phase is **derived, never stored** (`runstate.js derivePhase`); `done`/`stopped`/
-  `error` are transitions, not held phases — rejected a stored `ui.phase` (fixtures arm `ui.resync`/`liveTurn` directly,
-  so it desyncs on the first arm) and holding `done` (a late `title` must still land). See learnings 2026-10-30.
+- 2026-10-30 — BK-019: the chat-run phase is **derived, never stored** (`runstate.js derivePhase`; `done`/
+  `stopped`/`error` are transitions) — rejected a stored `ui.phase` (fixtures arm `ui.resync`/`liveTurn` directly,
+  so it desyncs) and holding `done` (a late `title` must still land). See learnings 2026-10-30.
 - 2026-10-30 — `runstate.js` owns slot **existence and identity**; `replay.js` keeps the per-slot dedupe arithmetic —
   rejected absorbing replay's watermark logic (~270 lines; fixtures write `ui.liveSeq` directly) and a stored-effects
   queue (transitions RETURN effect tokens; the router applies them). See learnings 2026-10-30.
-- 2026-10-30 — the `thinking`/`pills`/`transcript` cycle breaks by **injection wired in `transcript.js`'s module body** —
-  rejected re-export indirection (cycle stays live), a `bubble.js` extraction (can't break `thinking↔pills`, moves
-  probe-pinned code) and hoisting close calls to callers (probe F pins `endThinking`'s stack). See learnings 2026-10-30.
+- 2026-10-30 — the `thinking`/`pills`/`transcript` cycle breaks by **injection wired in `transcript.js`'s module
+  body** — rejected re-export indirection (cycle stays live), a `bubble.js` extraction (can't break `thinking↔pills`)
+  and hoisting close calls to callers (probe F pins `endThinking`'s stack). See learnings 2026-10-30.
 - 2026-10-30 — the JS unit tier runs the **real webui modules in cached headless Chrome over `http.server`** via
   `tests/test_jsunit.py` — rejected installing node/bun (none on this Mac) and browser-only lifecycle tests (~0.65 s/test
   keeps it affordable offline). See learnings 2026-10-30.
@@ -73,9 +193,9 @@ Format: `YYYY-MM-DD — decision — why`
 - 2026-10-29 — BK-017 **amends** the 2026-09-28 gesture-only unpin: follow.js also unpins on an upward scroll that is
   not an app write (±2 px) and lands `gap > 1` (keyboard/scrollbar fire no gesture) — rejected unpin on ANY upward
   scroll (a follower unpins at every thinking-strip collapse). See learnings 2026-10-29.
-- 2026-10-29 — BK-017 read-position preservation is **two-branch** (keep `scrollTop` if ≤ the new `maxTop`, else restore
-  the pre-change gap), gated by `isFollowing()` captured BEFORE the change — rejected pure distance-from-bottom (blind to
-  viewport clamps) and pure gap-preservation (drags a reader 47–71 px per collapse). See learnings 2026-10-29.
+- 2026-10-29 — BK-017 read-position preservation is **two-branch** (keep `scrollTop` if ≤ the new `maxTop`, else
+  restore the pre-change gap), gated by `isFollowing()` captured BEFORE the change — rejected pure distance-from-
+  bottom (blind to clamps) and pure gap-preservation (drags a reader 47–71 px per collapse). See learnings 2026-10-29.
 - 2026-10-29 — `#chat-log { overflow-anchor: none }` **kept though not load-bearing** — rejected removing it (a gap-0
   unpinned view still gets carried down and read as intent) and a ResizeObserver net (sees only the clamped value).
   See learnings 2026-10-29.

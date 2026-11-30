@@ -36,8 +36,8 @@ export function bumpWork() {
 /* Chat path: stop the indicator exactly once per request — on `turn_complete`
    (the answer has landed; auto-naming may still be running) or, as a fallback,
    when the stream ends/errors. Guarded so we never double-decrement and falsely
-   idle a concurrent background run. */
-let _chatWorkPending = false;
-export function markChatWork() { _chatWorkPending = true; }
-export function chatWorkPending() { return _chatWorkPending; }
-export function stopChatWork() { if (_chatWorkPending) { _chatWorkPending = false; workOff(); } }
+   idle a concurrent run. The guard is PER STREAM (multi-chat-stop): each chat
+   stream's ctx carries its own `work` flag — one page-wide boolean let a
+   second chat's send re-arm it while the first still held the count. */
+export function markChatWork(ctx) { ctx.work = true; }
+export function stopChatWork(ctx) { if (ctx.work) { ctx.work = false; workOff(); } }

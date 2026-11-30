@@ -38,17 +38,38 @@ reported).
 - `replay.test.js` — replay.js's dedupe rules as they exist pre-BK-019:
   per-run watermark, painted-interval skipping, the gap suffix, the
   run-identity cold-join triggers, `markRunDone` terminal stamping. Each
-  check's name states the rule it pins.
+  check's name states the rule it pins. BK-020's `/live` section runs the
+  real `fetchLive` over the tier's own `http.server`: a real 404 answers
+  the `{missing:true}` sentinel, transport down answers null (the one
+  `window.fetch` swap — that section's note says why it must be a swap).
+  The ask's `?since=` suffix is NOT pinned here: every `/api/…` path 404s
+  with or without a query, so no answer can discriminate it.
 - `runstate.test.js` — the run-lifecycle controller (BK-019 Step 3): one or
   more tests per transition T01–T22 + async T27, keyed to the recovery paths
   (names quote the design §4 table), plus the phase-derivation matrix, the
   D4/D5/D6 pins, and the reset pair pinning `resetUi()`'s runstate fields;
   BK-027's `bg …` tests cover the background-run marks (T28/T29, `ui.bgLive`).
-  T17/T20/T21/T27 live in resync.js since BK-034 and are imported from there.
+  T17/T20/T21/T27 live in resync.js since BK-034 and are imported from there;
+  BK-057 step 3 added the `bg Stop …` tests (T28's mark as Stop's fourth
+  source: the D4 hold beside it, the on-screen `bgRunStart` arm, the
+  run_done hand-back) — T30/T31/T33 moved to observe.js at runstate's cap.
+  multi-chat-stop added the `multi-chat …` tests: several own streams (one
+  turn each in `ui.liveTurns`, one entry each in the `ui.resync` map), the
+  screen-scoped composer and Stop (the derived predicates are imported from
+  runclaims.js), each terminal handing back only its own screen, and two
+  dropped streams recovering independently.
 - `observe.test.js` — BK-034's observed run (the third Stop source,
   `ui.observed`): the arm from the /messages join (T31) and rerouted events
   (T06), leave/switch (T30), the terminals (T10/T11/T18/T22), the observe-watch
-  tick (T32), stop racing done, and hidden mid-run.
+  tick (T32), stop racing done, and hidden mid-run. BK-057 step 3's `bg join`
+  tests ride T31: a `live:null` join on a screen marked by a bg run (T28)
+  arms Stop — the mark is the hold — and restates Send once the join's
+  `bg_live:null` heal frees it. The entry half (observe.js) and the
+  arm/clear writes (runstate.js) are imported separately, mirroring the split.
+  Its `screen mount` pair covers `screenEnter` (multi-chat-stop; it replaced
+  BK-057's `bgArm`): the toast / Fire-now mount runs no `/messages` join, so
+  the mark's Stop arms there instead (read-only), and every screen change
+  restates the composer for the NEW screen.
 - `stream_md.test.js` — BK-028's streaming markdown renderer (`stream_md.js`):
   `settle()`'s hold-back and repair table, the per-frame invariant (the
   morphed bubble equals a fresh `renderMd(settle(prefix))` on every frame),
@@ -58,6 +79,12 @@ reported).
   fixture and no rAF. `suite.html` loads the real `marked.min.js` +
   `purify.min.js` for it: without them `renderMd` falls back to `esc()` and
   every golden passes vacuously, which its first test pins.
+- `picker.test.js` — the effort picker (`picker.js`, effort-areas step 4):
+  `wirePicker()` over a DETACHED `<select>` and a health promise the test
+  resolves, rejects or leaves pending — saved pick wins, a fresh device sends
+  no effort until `/api/health`'s `chat_effort`, Max, Sonnet reveal/fallback.
+  It uses the page's real `localStorage` ("effort" key, restored per test).
+  The app.js boot call is pinned in `test_conventions.py`, not here.
 - `jsc_check.js` — jsc `checkModuleSyntax` parse-check (trust the printed
   line, `quit(1)` exits 0).
 - `run_jsunit.py` — the driver; `main()` returns the exit code so

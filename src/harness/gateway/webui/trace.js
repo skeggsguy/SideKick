@@ -86,3 +86,18 @@ export function createCapture() {
     },
   };
 }
+
+/* The clipboard payload behind the capture's Copy button (trace_copy.js):
+   a two-line correlation header, then the capture text VERBATIM. The paste is
+   read against the SERVER's clocks (runs/run_events, the llama-server log) —
+   copy time, session and run are what line the device's event-time stamps up
+   with those, which is the whole point of pasting the trace into a chat.
+   Pure so the jsunit tier pins the shape (missing meta degrades to "-"). */
+export function copyPayload(meta, body) {
+  const m = meta || {};
+  return (
+    `# sidekick debug trace copied ${m.copied ?? "-"}\n` +
+    `# session ${m.session ?? "-"} run ${m.run ?? "-"}\n` +
+    (body || "")
+  );
+}

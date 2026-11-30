@@ -6,7 +6,7 @@
    approvals.js — this module never touches the modal or the poll directly. */
 "use strict";
 
-import { api, esc } from "./dom.js";
+import { api, esc, riskBadge } from "./dom.js";
 
 // One labeled arg value, collapsed behind <details> when long — strings AND
 // serialized objects (a sheets_update values matrix must never dump raw).
@@ -40,12 +40,39 @@ function sourceLines(a) {
     (a.why_gated ? `<div class="why">${esc(a.why_gated)}</div>` : "");
 }
 
+// Card title shared by the pending card, the modal and history. A gate-parked
+// call (origin change, budget…) is titled by what the gate is about — the
+// server's gate_title — with the tool name kept small beside it; anything
+// else keeps the tool name. Hosts in gate_title/gate_fields come from page
+// URLs: esc() only, text position only.
+function approvalTitle(a) {
+  const name = a.gate_title
+    ? `${esc(a.gate_title)} <span class="tool-sub">${esc(a.tool)}</span>`
+    : esc(a.tool);
+  return `${riskBadge(a.classification)} ${name}${watchChip(a)}`;
+}
+
+// The gate's specifics ("approved for" / "now on"), from the server. When the
+// call itself has no args (browser_snapshot/read), these rows ARE the card.
+function gateRows(a) {
+  const f = a.gate_fields;
+  if (!f || typeof f !== "object") return "";
+  return Object.entries(f).map(([k, v]) => argRow(k, v)).join("");
+}
+
 // Amber cue for approvals instigated by watched content (e.g. an incoming
 // email) rather than Tom — the attacker-influenceable case.
 const watchChip = (a) =>
   a.source_kind === "watch" ? ' <span class="chip-watch">email-triggered</span>' : "";
 
 function approvalFields(a) {
+  const gate = gateRows(a);
+  const hasArgs = a.args && typeof a.args === "object" && Object.keys(a.args).length;
+  if (gate && !hasArgs) return gate;
+  return gate + toolFields(a);
+}
+
+function toolFields(a) {
   const { tool, args } = a;
   const row = (k, v) => `<div><b>${esc(k)}:</b> ${esc(v)}</div>`;
   const loadingLine = (what) => `<div class="empty">Loading ${esc(what)}…</div>`;
@@ -244,4 +271,4 @@ export function prunePreviews(pendingIds) {
 
 const isIrreversible = (a) => a.classification === "OUTWARD" || a.classification === "DESTRUCTIVE";
 
-export { approvalFields, sourceLines, watchChip, isIrreversible };
+export { approvalFields, approvalTitle, sourceLines, watchChip, isIrreversible };

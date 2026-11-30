@@ -16,6 +16,8 @@ else
     wait_s=$MIN_UPTIME_S   # can't read boot time: wait the full delay
 fi
 echo "$(date '+%Y-%m-%d %H:%M:%S') agentd-wrapper: pid $$, waiting ${wait_s}s for ${MIN_UPTIME_S}s uptime" >&2
+# wait_s goes NEGATIVE on any host up more than MIN_UPTIME_S — it prints at EVERY restart (the sleep is
+# skipped); "waiting -216930s" beside a restart is NOT a symptom (see .claude/gotchas.md for restart proof).
 [ "$wait_s" -gt 0 ] && sleep "$wait_s"
 
 # The llama server (HARNESS_LOCAL_URL, :8080) tries to open itself at login

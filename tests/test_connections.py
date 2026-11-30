@@ -21,6 +21,7 @@ def _gateway(public_url):
     # Only the OAuth routes are exercised; the other deps are never touched by
     # those handlers, so Nones are fine here.
     return Gateway(
+        chat_effort="high",
         sessions=None,
         runs=None,
         approval_store=None,

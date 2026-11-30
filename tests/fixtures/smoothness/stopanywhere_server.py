@@ -1,5 +1,7 @@
 """BK-034 probe server: the REAL gateway app (create_app over a scratch DB) with
-a slow fake agent, on an ephemeral 127.0.0.1 port — never agentd's 8787.
+a slow fake agent, on an ephemeral 127.0.0.1 port — never agentd's 8787. Nothing
+checks this hand-mirror of agentd's gateway wiring: change agentd's composition,
+change it here in the same commit (BK-057 learnings).
 
 Run under `uv run python` (needs the harness package); stopanywhere.py and
 senderstop.py spawn it (common.spawn_server). Prints `PORT <n>` on stdout once
@@ -123,6 +125,7 @@ async def main() -> None:
     tmp.mkdir(parents=True)
     db = await Database.open(tmp / "probe.db")
     gw = Gateway(
+        chat_effort="high",
         sessions=SessionStore(db),
         runs=RunStore(db),
         approval_store=ApprovalStore(db),

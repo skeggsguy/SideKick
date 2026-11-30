@@ -8,7 +8,8 @@ container into harness source. Two layers, both offline:
      the CONNECT tunnel / absolute-form forward paths with an injected
      connector).
 Plus module-contract pins (BK-037: stdlib-only import chain; the listen-port
-default), and the BK-037 relay-family refusals on both request paths.
+default), the BK-037 relay-family refusals on both request paths, and the
+BK-054 FD work (idle-tunnel reap, best-effort rlimit raise, startup line).
 """
 
 from __future__ import annotations
@@ -482,6 +483,299 @@ async def test_relay_guard_is_not_a_general_outage():
         upstream.close()
         await server.wait_closed()
         await upstream.wait_closed()
+
+
+# --- BK-054: FD ceiling + idle-tunnel reaping ----------------------------------
+
+
+def test_tunnel_idle_default_is_120s():
+    # The constant the two reap tests below patch by NAME (they use
+    # raising=False so their pre-feature red is "tunnel stays open", not
+    # AttributeError — this pin is what keeps the name honest).
+    assert ep.TUNNEL_IDLE_S == 120.0
+
+
+def _hold_upstream(eof_seen: asyncio.Future):
+    """Upstream that accepts a tunnel, waits for bytes, and resolves
+    eof_seen when the tunnel's upstream direction closes."""
+
+    async def hold(reader, writer):
+        while True:
+            data = await reader.read(4096)
+            if not data:
+                if not eof_seen.done():
+                    eof_seen.set_result(None)
+                # Returning from a start_server handler does NOT close its
+                # transport, and Server.wait_closed() waits for every
+                # connection to detach — without this close, _aclose() below
+                # burns its whole 5 s timeout on every green run (measured
+                # 5.26 s for this test). _aclose's bound stays as the RED-run
+                # guard (a never-reaped tunnel handler never ends).
+                writer.close()
+                return
+
+    return asyncio.start_server(hold, "127.0.0.1", 0)
+
+
+async def _aclose(server, timeout: float = 5.0) -> None:
+    # Bounded wait_closed: server.wait_closed() also waits for live handler
+    # tasks, and a NOT-yet-reaped tunnel handler never ends — on the red run
+    # an unbounded teardown hangs the suite instead of reporting the failure
+    # (the doctrine already set by test_relay_guard_is_not_a_general_outage).
+    server.close()
+    try:
+        await asyncio.wait_for(server.wait_closed(), timeout)
+    except (asyncio.TimeoutError, OSError):
+        pass
+
+
+async def test_idle_connect_tunnel_is_reaped_within_the_window(monkeypatch):
+    """BK-054: a pooled CONNECT tunnel that carries no bytes must not hold its
+    two fds for the browser's whole life (the 256 soft maxfiles from launchd
+    made that leak kill accept() with EMFILE). Pre-fix this is RED as measured
+    behaviour, not AttributeError: the tunnel stays open and both awaits time
+    out."""
+    monkeypatch.setattr(ep, "TUNNEL_IDLE_S", 0.25, raising=False)
+    loop = asyncio.get_running_loop()
+    upstream_eof = loop.create_future()
+    upstream = await _hold_upstream(upstream_eof)
+    upstream_port = upstream.sockets[0].getsockname()[1]
+
+    async def connector(addresses, port):
+        return await asyncio.open_connection("127.0.0.1", upstream_port)
+
+    server, port = await _start_proxy(resolver=_pub, connector=connector)
+    writer = None
+    try:
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        writer.write(b"CONNECT example.com:443 HTTP/1.1\r\n\r\n")
+        await writer.drain()
+        assert b"200" in await reader.readline()
+        await reader.readline()
+
+        started = loop.time()
+        # Send NOTHING. The reaper must close the client direction (read hits
+        # EOF) and the upstream direction (the hold handler records EOF).
+        got = await asyncio.wait_for(reader.read(1), 5)
+        elapsed = loop.time() - started
+        assert got == b"", "client direction never closed — idle tunnel not reaped"
+        await asyncio.wait_for(upstream_eof, 5)  # both directions, not just ours
+        # Generous ceiling: proves the window (0.25 s) drives the reap, not
+        # some incidental longer timeout; a fixed-timeout implementation
+        # anywhere near this scale fails the bound.
+        assert elapsed < 2.0, f"reaped only after {elapsed:.2f}s — not the idle window"
+    finally:
+        if writer is not None:
+            writer.close()
+        await _aclose(server)
+        await _aclose(upstream)
+
+
+async def test_half_closed_tunnel_still_reaps(monkeypatch):
+    """BK-054, the leak's worst shape: one direction ends, the other goes
+    silent. `gather` then waits on the one live pump forever, so the tunnel
+    held its two fds with NO traffic on either side — exactly the pooled-
+    tunnel leak. The watchdog is armed for the tunnel's whole life, not just
+    while both pumps run, so it must still reap here."""
+    monkeypatch.setattr(ep, "TUNNEL_IDLE_S", 0.25, raising=False)
+    loop = asyncio.get_running_loop()
+    upstream_eof = loop.create_future()
+    release = asyncio.Event()
+
+    async def hold_open(reader, writer):
+        # Reads the client's half-close, then goes SILENT and keeps the
+        # socket open (an upstream that never answers). Returning would close
+        # the fd and end the test for the wrong reason, so it parks on the
+        # test's release event.
+        while await reader.read(4096):
+            pass
+        if not upstream_eof.done():
+            upstream_eof.set_result(None)
+        await release.wait()
+        writer.close()
+
+    upstream = await asyncio.start_server(hold_open, "127.0.0.1", 0)
+    upstream_port = upstream.sockets[0].getsockname()[1]
+
+    async def connector(addresses, port):
+        return await asyncio.open_connection("127.0.0.1", upstream_port)
+
+    server, port = await _start_proxy(resolver=_pub, connector=connector)
+    writer = None
+    try:
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        writer.write(b"CONNECT example.com:443 HTTP/1.1\r\n\r\n")
+        await writer.drain()
+        assert b"200" in await reader.readline()
+        await reader.readline()
+
+        writer.write_eof()  # client half-close; our read side stays open
+        started = loop.time()
+        got = await asyncio.wait_for(reader.read(1), 5)
+        elapsed = loop.time() - started
+        assert got == b"", "half-open tunnel never reaped — an fd held forever"
+        await asyncio.wait_for(upstream_eof, 5)
+        assert elapsed < 2.0, f"reaped only after {elapsed:.2f}s — not the idle window"
+    finally:
+        if writer is not None:
+            writer.close()
+        release.set()  # let the parked upstream handler close and detach
+        await _aclose(server)
+        await _aclose(upstream)
+
+
+async def test_active_tunnel_survives_several_idle_windows(monkeypatch):
+    """Bytes every 100 ms against a 250 ms window — 10 pings span ~4 idle
+    windows; every ping resets the clock, so nothing may be reaped."""
+    monkeypatch.setattr(ep, "TUNNEL_IDLE_S", 0.25, raising=False)
+    loop = asyncio.get_running_loop()
+
+    async def echo_forever(reader, writer):
+        while True:
+            data = await reader.read(4096)
+            if not data:
+                break
+            writer.write(b"echo:" + data)
+            await writer.drain()
+        writer.close()
+
+    upstream = await asyncio.start_server(echo_forever, "127.0.0.1", 0)
+    upstream_port = upstream.sockets[0].getsockname()[1]
+
+    async def connector(addresses, port):
+        return await asyncio.open_connection("127.0.0.1", upstream_port)
+
+    server, port = await _start_proxy(resolver=_pub, connector=connector)
+    writer = None
+    try:
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        writer.write(b"CONNECT example.com:443 HTTP/1.1\r\n\r\n")
+        await writer.drain()
+        assert b"200" in await reader.readline()
+        await reader.readline()
+
+        started = loop.time()
+        for i in range(10):  # 10 × 100 ms = ~1.0 s of traffic = ~4 idle windows
+            ping = f"p{i:02d}".encode()
+            writer.write(ping)
+            await writer.drain()
+            echoed = await asyncio.wait_for(reader.readexactly(5 + len(ping)), 5)
+            assert echoed == b"echo:" + ping, f"ping {i} lost"
+            await asyncio.sleep(ep.TUNNEL_IDLE_S * 0.4)
+        elapsed = loop.time() - started
+        # The traffic must genuinely SPAN several idle windows. Without this
+        # bound the loop finished in ~10 ms (a local echo needs no sleep) and
+        # the test passed even with `_pump`'s activity bumps REMOVED — measured
+        # green under that mutation. The bound is what makes "survives several
+        # windows" a claim the test can refute.
+        assert elapsed > ep.TUNNEL_IDLE_S * 3, (
+            f"traffic spanned only {elapsed:.2f}s — an active tunnel must be "
+            f"exercised across several {ep.TUNNEL_IDLE_S}s idle windows"
+        )
+        assert not reader.at_eof(), "tunnel was reaped despite steady traffic"
+    finally:
+        if writer is not None:
+            writer.close()
+        await _aclose(server)
+        await _aclose(upstream)
+
+
+class _FakeResource:
+    """Stand-in for the `resource` module, patched onto the proxy's namespace
+    (ep.resource) — the helper must reach it by that name, never re-import."""
+
+    RLIMIT_NOFILE = "RLIMIT_NOFILE-fake"
+
+    def __init__(self, soft=256, hard=10**12, fail_get=False, fail_set=False):
+        self.soft, self.hard = soft, hard
+        self.fail_get, self.fail_set = fail_get, fail_set
+        self.set_calls: list[tuple] = []
+
+    def getrlimit(self, which):
+        if self.fail_get:
+            raise RuntimeError("boom (getrlimit)")
+        return (self.soft, self.hard)
+
+    def setrlimit(self, which, limits):
+        self.set_calls.append((which, limits))
+        if self.fail_set:
+            raise RuntimeError("boom (setrlimit)")
+        self.soft, self.hard = limits
+
+
+def test_raise_fd_limit_raises_soft_to_target(monkeypatch):
+    fake = _FakeResource(soft=256, hard=10**12)
+    monkeypatch.setattr(ep, "resource", fake)
+    assert ep.raise_fd_limit() == 4096
+    assert fake.set_calls == [(ep.resource.RLIMIT_NOFILE, (4096, 10**12))]
+
+
+def test_raise_fd_limit_caps_at_hard(monkeypatch):
+    fake = _FakeResource(soft=64, hard=1024)
+    monkeypatch.setattr(ep, "resource", fake)
+    assert ep.raise_fd_limit() == 1024
+    assert fake.set_calls == [(ep.resource.RLIMIT_NOFILE, (1024, 1024))]
+
+
+def test_raise_fd_limit_leaves_an_already_raised_soft_alone(monkeypatch):
+    fake = _FakeResource(soft=8192, hard=10**12)
+    monkeypatch.setattr(ep, "resource", fake)
+    assert ep.raise_fd_limit() == 8192
+    assert fake.set_calls == []
+
+
+def test_raise_fd_limit_treats_a_non_positive_hard_as_unlimited(monkeypatch):
+    # RLIM_INFINITY is +9.2e18 on macOS but -1 on Linux (rlim_t is unsigned;
+    # CPython's rlimit2py reads it back signed). min(4096, -1) is -1, which
+    # makes `soft < ceiling` false — the raise silently never happens on an
+    # unlimited-hard box. The sentinel guard is what keeps it honest.
+    fake = _FakeResource(soft=256, hard=-1)
+    monkeypatch.setattr(ep, "resource", fake)
+    assert ep.raise_fd_limit() == 4096
+    assert fake.set_calls == [(ep.resource.RLIMIT_NOFILE, (4096, -1))]
+
+
+def test_raise_fd_limit_leaves_an_unlimited_soft_alone(monkeypatch):
+    # A -1 soft is the same sentinel: "already unlimited". With a FINITE hard
+    # limit (a wrapper that resets only the soft limit leaves this shape)
+    # `soft < ceiling` is true, so without the sentinel guard the helper would
+    # LOWER an unlimited soft limit to the 4096 target.
+    fake = _FakeResource(soft=-1, hard=10**12)
+    monkeypatch.setattr(ep, "resource", fake)
+    assert ep.raise_fd_limit() == -1
+    assert fake.set_calls == []
+
+
+def test_raise_fd_limit_never_raises(monkeypatch):
+    # Either syscall exploding (launchd policy, weird platform errors) must
+    # not stop the proxy from starting, and must not propagate.
+    fake = _FakeResource(fail_get=True)
+    monkeypatch.setattr(ep, "resource", fake)
+    assert ep.raise_fd_limit() == -1  # unknowable, reported, service continues
+    fake = _FakeResource(soft=256, fail_set=True)
+    monkeypatch.setattr(ep, "resource", fake)
+    assert ep.raise_fd_limit() == 256  # stays on the inherited limit
+    assert fake.set_calls != []  # it tried, then swallowed
+
+
+def test_main_logs_startup_maxfiles_line(monkeypatch, capsys):
+    # The deploy check greps egress-proxy.log for this exact token; pin it.
+    fake = _FakeResource(soft=256, hard=10**12)
+    monkeypatch.setattr(ep, "resource", fake)
+
+    async def fake_serve(host, port):
+        pass
+
+    monkeypatch.setattr(ep, "_serve", fake_serve)
+    monkeypatch.setattr(
+        sys, "argv", ["egress-proxy", "--host", "127.0.0.1", "--port", "18080"]
+    )
+    ep.main()
+    out = capsys.readouterr().out
+    assert "maxfiles soft=4096" in out, (
+        "the startup line must carry the greppable token 'maxfiles soft=<n>' "
+        "— the BK-054 deploy check reads it from egress-proxy.log"
+    )
 
 
 def test_import_chain_stays_stdlib_only():

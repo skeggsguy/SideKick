@@ -24,3 +24,16 @@ export function setSendMode(mode) {
 export function sendMode() {
   return sendBtn.dataset.mode;
 }
+
+// multi-chat-stop: the composer is RESTATED only when a claim on the screen
+// changes (runstate.js header), so a missed restate would leave a button that
+// does the OPPOSITE of its label — a "Stop" tap submitting the input, a
+// "Send" tap posting /stop. app.js's two gates call this first with the
+// derived mode (runclaims composerMode): on disagreement it fixes the label
+// and swallows that one press. No data-mode yet (boot) reads as send.
+export function labelHeals(e, mode) {
+  if ((sendBtn.dataset.mode || "send") === mode) return false;
+  e.preventDefault();
+  setSendMode(mode);
+  return true;
+}

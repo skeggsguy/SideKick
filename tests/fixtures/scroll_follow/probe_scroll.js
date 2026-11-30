@@ -181,9 +181,11 @@ window.__probe = {
       pill: !pill.hidden,
       children: logEl.children.length,
       mode: document.querySelector("#chat-send").dataset.mode || "send",
-      // The in-flow live-turn status row (index.html): hidden at
-      // turn_complete, which makes #chat-log this much taller and drops
-      // maxTop — the completion boundary's VIEWPORT change (status-clamp).
+      // The in-flow live-turn status row (index.html): closed at turn_complete.
+      // Since BK-055 the close is ANIMATED (chat.css .cs-acc over --cs-dur —
+      // the box collapses, it is never display:none): statusH is the row's
+      // height BEFORE it, and the pre-BK-055 one-frame VIEWPORT change (maxTop
+      // dropping the row's 28 px) is now a settle, not a drop.
       statusH: document.querySelector("#chat-status").offsetHeight,
       statusHidden: document.querySelector("#chat-status").hidden,
       label: document.querySelector("#chat-status-label").textContent,
@@ -219,10 +221,12 @@ window.__probe = {
     // persisted store (the heal scenario reopens a finished session).
     resetTranscript(); // also resetFollow(): pinned=true, spring stopped
     ui.sessionId = null;
-    ui.resync = null;
-    ui.liveTurn = null;
+    ui.resync = {};
+    ui.liveTurns = [];
     ui.liveSeq = {};
     ui.liveDone = {};
+    ui.observed = null;
+    ui.bgLive = {};
     // The run CHROME returns to pristine too: a scenario that ends LIVE (t15b
     // leaves Stop armed on purpose) must not turn the NEXT scenario's
     // submit-click into a STOP-click, and the status row starts hidden.
@@ -249,10 +253,10 @@ window.__probe = {
   peek() {
     return {
       sessionId: ui.sessionId === undefined ? null : ui.sessionId,
-      liveTurn: ui.liveTurn
-        ? { session: ui.liveTurn.session === undefined ? null : ui.liveTurn.session,
-            detached: ui.liveTurn.detached === true } : null,
-      resync: ui.resync ? { id: ui.resync.id, seen: ui.resync.seen === true } : null,
+      // multi-chat-stop: one turn per stream, one resync per session.
+      liveTurns: ui.liveTurns.map((t) => ({
+        session: t.session === undefined ? null : t.session, detached: t.detached === true })),
+      resync: Object.fromEntries(Object.entries(ui.resync).map(([k, r]) => [k, { id: r.id, seen: r.seen === true }])),
     };
   },
   arm(name, sid) {
@@ -269,7 +273,7 @@ window.__probe = {
   openSession(id) { return openSession(id); },
   // Arm the detached-run recovery exactly as a dead socket would, then the
   // caller delivers run_done through the production events.js sink.
-  armResync(id) { ui.resync = { id, seen: true }; ui.liveTurn = { session: id }; return true; },
+  armResync(id) { ui.resync = { [id]: { id, seen: true } }; ui.liveTurns = [{ session: id }]; return true; },
   deliver(ev) { T.meta.deliverAt = Math.round(performance.now()); window.__sk.handleRunEvent(ev); return true; },
   scrollTop(v) { logEl.scrollTop = v; return logEl.scrollTop; }, // spy positive control
   // ── fake-scroller gate pin (plan criterion 3): drive the SAME production

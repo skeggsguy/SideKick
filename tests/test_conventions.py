@@ -1,4 +1,4 @@
-"""Static absence/presence pins for load-bearing conventions.
+r"""Static absence/presence pins for load-bearing conventions.
 
 This file pins invariants that can only be enforced via source scanning or
 build-time checks — runtime behavior can't prove absence of logic. A scan-only
@@ -7,6 +7,12 @@ assertion, and the scan's brittleness is explicitly accepted for the gotcha's
 specific risk.
 
 Everything provable behaviorally is pinned behaviorally in other test files.
+
+Pin-writing trap (all source pins here): the idiom that reads a function,
+`re.search(r"export function f\(.*?\n\}", code, re.S)`, is non-greedy to the
+first COLUMN-0 `}` — an inner block (or multi-line string line) closed at
+column 0 inside the pinned function truncates the view, leaving the pin green
+while it watches less than it claims. Keep pinned bodies indented.
 """
 
 from __future__ import annotations
@@ -795,31 +801,40 @@ def test_transcript_has_no_vertical_inner_scroller():
     never chained to the log (measured 86-711 px short of the bottom). Long
     bodies now flow at full height, clipped to a preview by showall.js with a
     "Show all" button. Allowlist, not a denylist: a new `overflow(-y): auto`
-    anywhere in chat.css must be argued into the list. Horizontal-only
-    scrollers (wide code blocks, tables) stay allowed. The ?recoverdebug
-    capture <pre> (events.js, inline 40vh) is the one deliberate exception:
-    debug-only, pinned by test_recover_debug_capture_reads_on_the_phone.
+    anywhere in the transcript stylesheets (chat.css, and copybar.css since
+    BK-056 styles transcript code blocks) must be argued into the list.
+    Horizontal-only scrollers (wide code blocks, tables) stay allowed. The
+    ?recoverdebug capture <pre> (events.js, inline 40vh) is the one deliberate
+    exception: debug-only, pinned by test_recover_debug_capture_reads_on_the_phone.
 
     Pinned in tests/test_conventions.py."""
     webui = _repo_root / "src/harness/gateway/webui"
-    css = re.sub(r"/\*.*?\*/", " ", (webui / "chat.css").read_text(), flags=re.S)
+    # A scroll box can arrive in a NEW stylesheet as easily as in chat.css —
+    # every sheet that styles transcript content belongs in this scan.
+    sheets = {
+        "chat.css": (webui / "chat.css").read_text(),
+        "copybar.css": (webui / "copybar.css").read_text(),
+    }
     vertical_ok = {"#chat-log", ".modal-fields", "#chat-input"}  # the log; the modal; the composer
     horizontal_ok = {".md pre", ".md-table-wrap"}
     offenders = []
-    for sel, body in re.findall(r"([^{}]+)\{([^{}]*)\}", css):
-        sel = " ".join(sel.split())
-        for prop, val in re.findall(r"(overflow(?:-[xy])?)\s*:\s*([^;]+)", body):
-            if not re.search(r"\b(auto|scroll)\b", val):
-                continue
-            allowed = vertical_ok if prop != "overflow-x" else vertical_ok | horizontal_ok
-            if sel not in allowed:
-                offenders.append(f"{sel} {{ {prop}: {val.strip()} }}")
+    for sheet, raw in sheets.items():
+        css = re.sub(r"/\*.*?\*/", " ", raw, flags=re.S)
+        for sel, body in re.findall(r"([^{}]+)\{([^{}]*)\}", css):
+            sel = " ".join(sel.split())
+            for prop, val in re.findall(r"(overflow(?:-[xy])?)\s*:\s*([^;]+)", body):
+                if not re.search(r"\b(auto|scroll)\b", val):
+                    continue
+                allowed = vertical_ok if prop != "overflow-x" else vertical_ok | horizontal_ok
+                if sel not in allowed:
+                    offenders.append(f"{sheet}: {sel} {{ {prop}: {val.strip()} }}")
     assert not offenders, gotcha(
         "transcript-one-scroller",
-        "chat.css grew a scroll box inside the transcript — on iOS it traps the swipe "
-        "and a wheel over it never reaches #chat-log; clip it with showall.js "
+        "chat.css/copybar.css grew a scroll box inside the transcript — on iOS it traps "
+        "the swipe and a wheel over it never reaches #chat-log; clip it with showall.js "
         f"(makeClip) instead: {offenders}",
     )
+    css = re.sub(r"/\*.*?\*/", " ", sheets["chat.css"], flags=re.S)
     clip = re.search(r"\.clip \{([^}]*)\}", css)
     assert clip and re.search(r"overflow:\s*clip", clip.group(1)), gotcha(
         "transcript-one-scroller",
@@ -928,6 +943,218 @@ def test_markdown_tables_scroll_via_wrapper_not_display_block():
         "md-table-scroll-wrap",
         "the wrap replacer no longer re-emits the matched table markup — the "
         "wrapper must wrap the table, never replace it",
+    )
+
+
+def test_rendermd_wraps_code_blocks_with_copy_after_sanitize():
+    """BK-056 criterion 1 (source half): renderMd splices a Copy button inside a
+    .md-code-wrap over every <pre> — AFTER DOMPurify (splicing before sanitize
+    wraps static markup over untrusted HTML, the exact failure the table pin
+    guards on the table side) and AFTER the table wrap. The order is load-bearing:
+    the table pin reads the FIRST html.replace in this function, so a code splice
+    placed first re-targets THAT pin onto the <pre> regex and it reds with a
+    misleading message (both pins red — measured, 2026-11-20). The button literal
+    is static and carries type="button"; .md-copy is the anchor Step 3's delegated
+    handler selects on, so a renamed class or a dropped ${m} (which would delete
+    the matched code) must fail here, not in a browser. (2026-11-20)
+
+    Pinned in tests/test_conventions.py."""
+    js = (_repo_root / "src/harness/gateway/webui/dom.js").read_text()
+    code = re.sub(r"/\*.*?\*/", " ", js, flags=re.S)
+    code = re.sub(r"(?m)^\s*//.*$", " ", code)
+    fn = re.search(r"export function renderMd\(.*?\n\}", code, re.S)
+    assert fn, gotcha("md-copy-splice", "renderMd missing from dom.js")
+    body = fn.group(0)
+    # Same "/…/g replace" inventory the table pin reads: index 0 is the regex
+    # THAT pin sees, so it must stay the table wrap; index 1 is this splice.
+    patterns = re.findall(r"html\.replace\(\s*(/\S*/g)\s*,", body)
+    assert len(patterns) >= 2, gotcha(
+        "md-copy-splice",
+        "renderMd no longer has two global-regex wraps — the Copy splice over "
+        "<pre> is gone (fenced blocks lost their Copy button) or stopped being "
+        "a single global html.replace over sanitized html",
+    )
+    assert patterns[0].startswith("/<table"), gotcha(
+        "md-copy-splice",
+        "the code-block splice moved BEFORE the table wrap — the table pin "
+        "reads the FIRST html.replace in renderMd as the .md-table-wrap line, "
+        "so it now reads the <pre> regex and goes red too; the table replace "
+        "must stay first",
+    )
+    splice = patterns[1]
+    tail = "<\\/pre>/g"  # the source literal escapes the closing slash
+    assert splice.startswith("/<pre") and splice.endswith(tail), gotcha(
+        "md-copy-splice",
+        f"the splice regex no longer spans <pre …> through </pre>: {splice}",
+    )
+    assert "[^>]*" in splice, gotcha(
+        "md-copy-splice",
+        "the splice only matches a bare <pre> — raw-HTML pres that carry "
+        "attributes (class/style) then never get the Copy button",
+    )
+    assert "\\s\\S" in splice, gotcha(
+        "md-copy-splice",
+        "the splice regex can no longer cross newlines — code blocks are "
+        "multi-line, so nothing would ever be wrapped",
+    )
+    assert "DOMPurify.sanitize" in body, gotcha(
+        "md-copy-splice", "renderMd no longer sanitizes with DOMPurify"
+    )
+    assert body.index("DOMPurify.sanitize") < body.index(splice), gotcha(
+        "md-copy-splice",
+        "the code splice no longer runs over DOMPurify's output — wrapping "
+        "pre-sanitize HTML splices static markup into untrusted content",
+    )
+    # The splice has to REACH the return value. A bare `html.replace(...)`
+    # statement (dropped assignment/return) leaves the regex, the literal and
+    # the ordering all intact while no button ever renders — every check above
+    # stays green (plant-and-remove, 2026-11-20).
+    assert re.search(
+        r"(?:return\s+html|html\s*=\s*html)\.replace\(\s*" + re.escape(splice), body
+    ), gotcha(
+        "md-copy-splice",
+        "the Copy splice's result is discarded — html.replace(...) must be the "
+        "returned expression (or assigned back to html before the return), else "
+        "the button markup is computed and never rendered",
+    )
+    after = body[body.index(splice):]
+    assert (
+        '<div class="md-code-wrap"><button type="button" class="md-copy" '
+        'aria-label="Copy code"><span class="md-copy-chip">${_COPY_ICON}'
+        "</span></button>${m}</div>"
+    ) in after, gotcha(
+        "md-copy-splice",
+        'the splice replacer no longer wraps the block (${m}) in a .md-code-wrap '
+        'carrying the static icon button <button type="button" class="md-copy" '
+        'aria-label="Copy code"><span class="md-copy-chip">${_COPY_ICON}</span>'
+        "</button> — dropping ${m} deletes the code it matched; the button's "
+        "type/class stop a form-submit and let Step 3's delegated handler find "
+        "it; aria-label names the icon-only button for VoiceOver",
+    )
+    # The glyph is the button's whole visible meaning and is defined OUTSIDE
+    # renderMd (_COPY_ICON): it must stay the copy mark — a .md-copy-i svg,
+    # aria-hidden, carrying the two square outlines — or the icon-only button
+    # renders blank and loses its only affordance with every pin above green.
+    icon = re.search(
+        r"const _COPY_ICON\s*=\s*(.*?)\nexport function renderMd", code, re.S
+    )
+    assert (
+        icon
+        and 'class="md-copy-i"' in icon.group(1)
+        and 'aria-hidden="true"' in icon.group(1)
+        and "<rect" in icon.group(1)
+        and "<path" in icon.group(1)
+    ), gotcha(
+        "md-copy-splice",
+        "_COPY_ICON (dom.js) no longer defines the copy glyph — a "
+        '<svg class="md-copy-i"> with aria-hidden="true" and the two square '
+        "outlines (<rect>/<path>) — the icon-only button would render empty",
+    )
+
+
+def test_copy_chip_reserves_a_gutter_so_no_code_glyph_sits_under_it():
+    """BK-056 criterion 1, the half the splice pin cannot see: the Copy chip is
+    an OVERLAY at the block's top-right (position: absolute, a sibling of the
+    <pre>), so what the code must keep clear of is the chip's own width.
+
+    Measured 2026-11-20 at 390px in WebKit AND Chromium (Playwright probe on a
+    painted bubble, scratch workdir): without a reserved gutter the chip covered
+    the tail of the longest line — 13px of the sample line's last glyphs — and
+    because that line FIT the pre (scrollWidth == clientWidth, maxScroll 0)
+    there was no scroll that could recover it; on an overflowing line max
+    scroll still left ~61px under the chip. The fix keeps the design (same
+    overlay, same sibling, no JS, no scroll container) and reserves chip + 8px
+    INSIDE the <pre> — the scroll box — so the content edge stops left of the
+    chip in BOTH ack states.
+
+    2026-11-21, the icon redesign (the user: the 80x44 text chip was
+    "awkwardly large … half the size ish, a copy icon … a square outline"):
+    the chip is now a 32px icon square and the 44px iOS tap target moved onto
+    the transparent button box around it. What this pin must hold together:
+    --md-copy-w is the CHIP's size (identical in both ack states — the ack
+    swaps the glyph, never the box), the gutter still derives from it (+ 8px
+    = the chip's 4px inset + 4px breathing, the inset now the chip's margin
+    against the corner-hugging box), and the tap target never shrinks below
+    44px just because the visible chip did.
+
+    Pinned in tests/test_conventions.py."""
+    css = (_repo_root / "src/harness/gateway/webui/copybar.css").read_text()
+    rules = _css_rules(css)
+    bodies = {" ".join(sels): body for sels, body in rules}
+
+    m = re.search(r"--md-copy-w\s*:\s*(\d+)px", bodies.get(".md-code-wrap", ""))
+    assert m and 24 <= int(m.group(1)) <= 40, gotcha(
+        "md-copy-gutter",
+        "copybar.css --md-copy-w must be the icon chip's px size (24–40): the "
+        "chip and the code's reserved gutter are both sized from it — above 40 "
+        "it drifts back toward the bulky 80px text chip and eats code width, "
+        f"below 24 the glyph crowds the chip (got {m.group(1) if m else 'no var'})",
+    )
+
+    pre_rule = [b for sels, b in rules if any(s.endswith("> pre") for s in sels)]
+    assert pre_rule, gotcha(
+        "md-copy-gutter",
+        "copybar.css lost the `… > pre { padding-right: … }` rule: the overlay "
+        "chip then covers the tail of wide code lines, and a line that FITS "
+        "the pre cannot be scrolled out from under it at all (measured "
+        "2026-11-20: maxScroll 0, 13px of glyphs unreachable)",
+    )
+    pad = re.search(
+        r"padding-right\s*:\s*calc\(\s*var\(--md-copy-w\)\s*\+\s*(\d+)px\s*\)",
+        pre_rule[0],
+    )
+    assert pad, gotcha(
+        "md-copy-gutter",
+        "the code <pre>'s reserved gutter no longer derives from --md-copy-w "
+        "(chip + 8px = 4px inset + 4px breathing) — a hardcoded value "
+        "drifts from the chip's width and the hidden-tail overlap returns "
+        "silently",
+    )
+    assert int(pad.group(1)) >= 8, gotcha(
+        "md-copy-gutter",
+        "the reserved gutter dropped below the chip's 4px right inset + 4px "
+        "breathing — the chip overlays the code's last glyphs again",
+    )
+
+    chip = bodies.get(".md-copy .md-copy-chip", "")
+    assert re.search(r"width\s*:\s*var\(--md-copy-w\)", chip) and re.search(
+        r"height\s*:\s*var\(--md-copy-w\)", chip
+    ), gotcha(
+        "md-copy-gutter",
+        "the .md-copy-chip box no longer sizes BOTH axes from --md-copy-w: the "
+        "rest and ack states must be the same square, or the wider state grows "
+        "past the gutter and covers the line end while it stands",
+    )
+    assert re.search(r"margin\s*:\s*4px\s+4px\s+0\s+0", chip) or re.search(
+        r"margin-right\s*:\s*4px", chip
+    ), gotcha(
+        "md-copy-gutter",
+        "the chip lost its 4px top/right inset (margin: 4px 4px 0 0 against the "
+        "corner-hugging button box) — the gutter calculation (chip + 4px inset "
+        "+ 4px breathing) is stated for that inset; a re-inset chip needs the "
+        "reserve recomputed and re-measured",
+    )
+
+    btn = bodies.get(".md-copy", "")
+    assert (
+        re.search(r"position\s*:\s*absolute", btn)
+        and re.search(r"top\s*:\s*0", btn)
+        and re.search(r"right\s*:\s*0", btn)
+    ), gotcha(
+        "md-copy-gutter",
+        "the button box left position:absolute / top:0 / right:0 — it hugs the "
+        "wrap corner so the 44px tap slop lands over the code (already the "
+        "chip's), never on content outside the wrap (the old ::after "
+        "hit-expander reason); the inset math above is stated for this anchor",
+    )
+    assert re.search(r"(?:min-)?width\s*:\s*44px", btn) and re.search(
+        r"(?:min-)?height\s*:\s*44px", btn
+    ), gotcha(
+        "md-copy-tap-target",
+        "the .md-copy tap target dropped below 44px on the BOX itself — iOS "
+        "wants 44pt (Apple HIG). The visible chip is small by design; the "
+        "target must not shrink with it, and a ::after hit-expander is "
+        "forbidden (it would steal taps from content outside the wrap)",
     )
 
 
@@ -1304,6 +1531,288 @@ def test_card_titles_cannot_widen_a_cards_pane():
     )
 
 
+def test_tool_rows_cannot_starve_their_description_on_phones():
+    """BK-016 (2026-11-02): at 390px the Schedule card's always-ask row rendered its
+    186-word description ONE WORD PER LINE — a 14px-wide glyph column, 192 line boxes,
+    9.14× a full-width control of the same text (scratch/bk016/baseline.json) — while
+    the state label sat alone in the card's empty right half. `.tool-meta` was
+    `flex: 1`, which IS `flex-basis: 0%`: the description track owned only the
+    leftover, and the longest state label ("Always asks — schedule self-edits are
+    always reviewed") is a `flex: 0 1 auto` sibling whose max-content basis is 310px —
+    332 − 310 − 8(gap) = 14px of leftover (scratch/bk016/diagnosis.md). The fix
+    (shape A, .claude/decisions.md): a real non-zero flex-basis on
+    `.tool-row .tool-meta` PLUS `flex-wrap: wrap` on `.tool-row` inside a
+    `@media (max-width: 600px)` gate.
+
+    The two halves are ONE mechanism: under `flex-wrap: wrap`, line packing compares
+    each item's HYPOTHETICAL main size, so a real non-zero basis converts the leftover
+    track into a BUDGETED one — meta's basis + gap + the label's 310px can't share a
+    332px line, and the label is forced onto its OWN line with no rule on the label
+    side. And the basis is geometry-inert only where the row has room for basis +
+    sibling bases + gap (content ≥ 558px, viewport ≥ 616px) — NOT merely where
+    leftover is positive: in the 601–615px band the basis shares flex-shrink and the
+    longest label can take a second line (panels.css comment carries the trap). No
+    device width lives there; the gate mirrors BK-015's and widening it is BK-043's
+    call — amend this pin in that change, not silently.
+
+    Pinned structurally, not numerically (the clinic's step-2 read): any non-zero
+    flex-basis wins (240px shipped; a tuning pass may retune it), and the wrap is
+    gated at max-width ≤ 600px — a wider or absent gate re-decides the desktop
+    geometry that measured 0-diff identical at 1280/744 (criterion 4). The basis half
+    reads the CASCADE at 390px, not "any matching rule": among the flex-basis /
+    flex-shorthand declarations on rules that TARGET the track — any selector ENDING
+    `.tool-meta`; the class is built only inside `.tool-row` (settings.js
+    renderToolRow + the Orphaned-grants row) — and that APPLY at 390px (un-gated, or
+    a gate whose min/max-width admit 390; an unreadable width counts as applying),
+    the winner is the most-specific, then last-in-source-order declaration, and it
+    must be budgeted; any track rule above the base spec (0,2,0) must budget itself,
+    because the pin cannot prove some even-more-specific rule saves every row a
+    starve reaches. The first cut's "any rule budgets" read kept two silent greens
+    the cleric proved (fix round 1): a later `.tool-row .tool-meta { flex: 1 }`
+    re-starves by cascade ORDER and `#tools-list .tool-row .tool-meta { flex: 1 }`
+    by SPECIFICITY — both RED now (battery E1/E4/E4b/E4c). Tuning the honest way
+    stays GREEN: the budget moved inside a phone gate (E6), a starved basis parked
+    behind a min-width the phone never hits (E5), a bare `.tool-meta` rule the base
+    rule out-specifies (E7), and a comma-OR desktop query that excludes 390 in every
+    branch (E10). Specificity is regex-scored — `:is(`/`:not(`/`:where(`/`:has(`
+    count as most-specific rather than be under-read — and an `!important`
+    declaration is lifted to most-specific too, because ignoring it (as the first cut
+    did) lets a low-spec `!important` starve out-rank the budget unseen (E9; webui
+    ships none — grep). The wrap half stays EXACT-selector (`.tool-row` alone) by
+    the hand-back's direction: its contract is the ≤600px ceiling where false
+    positives on the file's other real `flex-wrap: wrap` rules were the recorded
+    risk, and a mis-specificated wrap rule would change desktop geometry (BK-043's
+    ground), not starve the phone track.
+
+    Honest per BK-020: 15 RED runs — the true pre-fix bytes (P0) plus fourteen
+    structural mutations (M1–M8, E1, E4, E4b, E4c, E8, E9, each one logical change)
+    — and GREEN on the shipped file plus four tuning allowances (E5–E7, E10); every
+    case restores byte-exact and re-runs GREEN. The transcript is
+    scratch/bk016/redproofs.txt.
+
+    Pinned in tests/test_conventions.py."""
+    panels = (_repo_root / "src/harness/gateway/webui/panels.css").read_text()
+    outside, blocks = _split_media(panels)
+    BASE_SPEC = (0, 2, 0)  # the shipped rule's specificity: `.tool-row .tool-meta`
+
+    def spec(sel: str) -> tuple[int, int, int]:
+        """(id, class, type) specificity, regex-scored. Functional pseudo-classes
+        (`:is(`/`:not(`/`:where(`/`:has(`) score their ARGUMENTS, which a regex can't
+        follow in — treated as most-specific, so an exotic selector gets asked to
+        budget the track (over-read) rather than under-read into a silent green."""
+        if any(p in sel for p in (":is(", ":not(", ":where(", ":has(")):
+            return (9, 9, 9)
+        ids = len(re.findall(r"#[\w-]+", sel))
+        cls = len(re.findall(r"\.[\w-]+|\[[^\]]*\]|:(?!:)[\w-]+", sel))
+        typ = len(re.findall(r"(?:^|[\s>+~])[a-z][\w-]*(?![\w-])", sel, re.I))
+        return (ids, cls, typ)
+
+    def targets_track(sel: str) -> bool:
+        """A selector hits the description track when it ENDS on `.tool-meta`: the
+        class is built only inside `.tool-row` (settings.js renderToolRow and the
+        Orphaned-grants row), so even `#tools-list .tool-meta` or a bare `.tool-meta`
+        lands on the real rows — a "contains `.tool-row`" match would miss both."""
+        return sel.endswith(".tool-meta")
+
+    def applies_at_phone(cond: str) -> bool:
+        """Does an @media condition admit a 390px viewport? em/rem convert at the
+        initial 16px, and a comma is an OR — one admitting branch is enough, so a
+        `@media (max-width: 600px), (min-width: 900px)` starve can't hide behind its
+        excluding sibling. A width the regex can't read (calc(), range syntax,
+        `(hover: none)`) admits 390 — a rule behind it COULD be what starves the
+        phone, so it must budget the track; only a width that provably EXCLUDES 390
+        in EVERY branch exempts a rule (this is the tuning allowance a min-width gate
+        buys)."""
+
+        def branch(part: str) -> bool:
+            def px(m: re.Match) -> float:
+                return float(m.group(1)) * (16.0 if m.group(2) != "px" else 1.0)
+
+            mn = re.search(r"min-width:\s*(\d+(?:\.\d+)?)(px|em|rem)", part)
+            mx = re.search(r"max-width:\s*(\d+(?:\.\d+)?)(px|em|rem)", part)
+            return (px(mn) if mn else 0.0) <= 390 <= (px(mx) if mx else float("inf"))
+
+        # Split on TOP-LEVEL commas only (a comma inside :is()/calc() stays put).
+        parts: list[str] = []
+        depth = start = 0
+        for i, ch in enumerate(cond):
+            depth += (ch == "(") - (ch == ")")
+            if ch == "," and depth == 0:
+                parts.append(cond[start:i])
+                start = i + 1
+        parts.append(cond[start:])
+        return any(branch(p) for p in parts)
+
+    def budgeted(value: str) -> bool:
+        v = value.lower()
+        # Content-sized and initial-valued keywords all reopen the 310px contest:
+        # flex-basis's initial value is `auto`, and `initial`/`unset`/`inherit` resolve
+        # to it — reading any of them as a budget would keep the pin green while the
+        # track starved (BK-020's silent-green class).
+        if v in (
+            "auto",
+            "content",
+            "none",
+            "min-content",
+            "max-content",
+            "fit-content",
+            "initial",
+            "inherit",
+            "unset",
+            "revert",
+            "revert-layer",
+        ):
+            return False
+        if v.startswith("var("):
+            return False  # unprovable statically: never let it read as a budget
+        calc = re.fullmatch(r"calc\((.*)\)", v)
+        if calc:  # calc(0px) is still zero; any non-zero term is a real budget
+            return re.search(r"[1-9]", calc.group(1)) is not None
+        return re.fullmatch(r"0(\.0+)?(px|em|rem|ch|pt|%)?", v) is None
+
+    # The CASCADE read at 390px, not "any matching rule" (fix round 1, hand-back 1):
+    # among the flex-basis / flex-shorthand declarations on rules that target the
+    # track AND apply at 390px, the winner is the most specific, then the last in
+    # source order — a later `flex: 1` re-starves by cascade order exactly like the
+    # pre-fix file did, so "some rule budgets it" is not enough. `_css_rules(panels)`
+    # on the WHOLE file yields innermost rules in source order with the @media
+    # prelude dropped (verified against the shipped file); whether a rule sits behind
+    # a phone-width gate comes from `_split_media`'s blocks matched by rule text —
+    # identical text resolves identically wherever it sits, so key membership is
+    # sound, and a rule appearing ONLY behind a 390-excluding gate is the exempted
+    # desktop tuning. webui ships no `!important` (grep); one appearing is read as
+    # most-specific rather than ignored, so it cannot out-rank the budget unseen.
+    def key(rule: tuple[list[str], str]) -> tuple[tuple[str, ...], str]:
+        sels, body = rule
+        return (tuple(sels), body)
+
+    phone_keys = {key(r) for r in _css_rules(outside)} | {
+        key(r)
+        for cond, body in blocks
+        if applies_at_phone(cond)
+        for r in _css_rules(body)
+    }
+
+    decls: list[tuple[tuple[int, int, int], int, list[str], str]] = []
+    for order, rule in enumerate(_css_rules(panels)):
+        sels, body = rule
+        hits = [s for s in sels if targets_track(s)]
+        if not hits or key(rule) not in phone_keys:
+            continue  # not the track at 390px — e.g. a starve parked in a min-width gate
+        found = list(re.finditer(r"(?<![-\w])(flex-basis|flex)\s*:\s*([^;{}]+)", body))
+        if not found:
+            continue  # the cascade is per-property: a rule without one can't win THIS one
+        # `!important` starts its own cascade origin: it beats every normal
+        # declaration regardless of specificity, and inside that origin specificity
+        # then order decide exactly as below. Within a block the last IMPORTANT
+        # declaration beats a later normal one, so pick it and lift its spec to
+        # most-specific — otherwise a low-specificity `!important` starve would lose
+        # to the shipped budget in this read while winning in the browser (E9).
+        important = [m for m in found if re.search(r"!\s*important\s*$", m.group(2), re.I)]
+        pick = important[-1] if important else found[-1]
+        prop = pick.group(1)
+        value = re.sub(r"!\s*important\s*$", "", pick.group(2).strip(), flags=re.I)
+        if prop == "flex-basis":
+            basis = value.split()[0]
+        else:
+            # flex shorthand: the non-numeric token is the basis; none = 0%. `flex: 1`
+            # IS `flex-basis: 0%` — the starved shape must never read as budgeted.
+            basis = next((t for t in value.split() if not re.fullmatch(r"[\d.]+", t)), "0%")
+        decls.append(
+            ((9, 9, 9) if important else max(spec(s) for s in hits), order, hits, basis)
+        )
+
+    def shown(d: tuple) -> str:
+        return f"`{', '.join(d[2])}` → basis `{d[3]}` spec {d[0]}"
+
+    winner = max(decls, key=lambda d: (d[0], d[1])) if decls else None
+    assert winner is not None and budgeted(winner[3]), gotcha(
+        "tools-row-starved-description",
+        "`.tool-row .tool-meta` no longer budgets its track"
+        + (
+            f" — the declaration that wins the cascade at 390px is {shown(winner)}"
+            if winner
+            else " — no rule applying at 390px declares flex-basis on the track, and "
+            "the initial `auto` is content-sized"
+        )
+        + f" (track declarations applying at 390px, source order: "
+        f"{[shown(d) for d in decls] or 'none'}). `flex: 1` IS `flex-basis: 0%` — the "
+        "description then owns only the leftover after the state label's max-content "
+        "hypothetical size, and the longest label (310px in a 332px card content box) "
+        "eats it whole: at 390px the description wrapped one word per line into a "
+        "14px × 3339px glyph column, 192 line boxes, 9.14× the full-width control "
+        "(BK-016, scratch/bk016/baseline.json). `0` and `auto` are just as inert as "
+        "`flex: 1` — including one re-declared AFTER the budgeted rule by a same- or "
+        "more-specific selector, which is how a later 'cleanup' silently re-opens BK-016.",
+    )
+
+    # Fail-closed companion (hand-back 2): a track rule above the base spec wins over
+    # the shipped rule wherever the file puts it, and the pin cannot prove that some
+    # even-more-specific budget covers EVERY row the starve reaches — so any such rule
+    # must budget the track itself.
+    over = [d for d in decls if d[0] > BASE_SPEC and not budgeted(d[3])]
+    assert not over, gotcha(
+        "tools-row-starved-description",
+        f"rules MORE specific than `.tool-row .tool-meta` starve the track: "
+        f"{[shown(d) for d in over]} — spec above {BASE_SPEC} beats the base rule "
+        "wherever source order puts it: `#tools-list .tool-row .tool-meta { flex: 1 }` "
+        "lands on the real rows (settings.js renders them into `#tools-list`) and "
+        "re-opens BK-016 exactly as it shipped. Any track-targeting rule above "
+        "(0,2,0) must declare a budgeted basis itself.",
+    )
+
+    def row_wrap_values(rules: list[tuple[list[str], str]]) -> list[str]:
+        return [
+            m.group(1).split()[0]
+            for sels, body in rules
+            if ".tool-row" in sels
+            for m in [re.search(r"flex-wrap\s*:\s*([^;{}]+)", body)]
+            if m
+        ]
+
+    def phone_gate(cond: str) -> bool:
+        m = re.search(r"max-width:\s*(\d+(?:\.\d+)?)(px|em|rem)", cond)
+        return bool(m) and float(m.group(1)) <= (600 if m.group(2) == "px" else 37.5)
+
+    # (b1) the wrap lives inside a ≤600px gate — the half that gives each track its own
+    # line once the basis made the hypothetical sizes real.
+    gated = [(cond, v) for cond, body in blocks for v in row_wrap_values(_css_rules(body))]
+    in_phone = [v for cond, v in gated if phone_gate(cond)]
+    assert "wrap" in in_phone, gotcha(
+        "tools-row-starved-description",
+        f"`.tool-row` has no `flex-wrap: wrap` inside a max-width ≤ 600px query "
+        f"(values found in such gates: {in_phone or 'none'}; the file's @media "
+        f"conditions: {[c for c, _ in blocks] or 'none'}). The basis half only pays off "
+        "WITH the wrap: under wrap, line packing compares hypothetical sizes (meta's "
+        "basis + gap + the label's 310px), so the label takes its own line instead of "
+        "starving the description. Do not 'fix' wider viewports by widening this gate "
+        "or dropping it: basis inertness needs room for basis + sibling bases + gap "
+        "(content ≥ 558px, viewport ≥ 616px), NOT merely positive leftover — 601–615px "
+        "is where that trap bites, and BK-043 owns the tablet widths.",
+    )
+    # (b2) and NO wrap anywhere else — un-gated OR inside a wider gate: desktop and iPad
+    # rows ship unwrapped and measured 0-diff identical inside the gate (1280 and 744,
+    # both engines). A second, wider gate is how the ceiling gets widened one block at
+    # a time, so it is the same failure as no gate at all.
+    stray = [
+        f"{cond} → {v}"
+        for cond, v in gated
+        if not phone_gate(cond) and v in ("wrap", "wrap-reverse")
+    ] + [
+        f"un-gated → {v}"
+        for v in row_wrap_values(_css_rules(outside))
+        if v in ("wrap", "wrap-reverse")
+    ]
+    assert not stray, gotcha(
+        "tools-row-starved-description",
+        f"`.tool-row` wraps outside a max-width ≤ 600px query ({stray}) — desktop/iPad "
+        "rows shipped unwrapped and measured identical pre/post only because the gate "
+        "holds (criterion 4); a wider (or un-gated) wrap re-decides the tablet band for "
+        "them and pre-empts BK-043. If BK-043 moves this gate, amend this pin in the "
+        "same change.",
+    )
+
+
 def test_transcript_replay_buffers_live_events():
     """Opening a still-RUNNING session replays stored messages while live
     events keep arriving: unbuffered, they paint above the not-yet-fetched
@@ -1486,23 +1995,36 @@ def test_recovery_renders_arm_and_consume_the_discard_flag():
         watchdogTick (the old resyncRun name is gone, and events.js asks
         /live zero times itself — a second decision tree is what drifted
         before);
-    (3) every heal states the discard at the call: the persisted-heal tail
-        renders renderSession(id, true, true) and the cold join's render
-        carries its terminal verdict renderSession(id, terminal, true) (the
-        third argument is BK-017's preserveRead, likewise stated at the
-        call). Step 4 moved the calls into the fx maps' bindings, so the
-        claim is now: the transition pushes the rerenderHeal/rerenderCold
-        EFFECT (runstate, guard included) and BOTH routers bind those tokens
-        to renderSession with the discard args;
+    (3) every heal states the discard at the call: BOTH routers' fx maps
+        bind the rerenderHeal/rerenderCold tokens to renderSession WITH the
+        discard args (the third argument is BK-017's preserveRead, likewise
+        stated at the call);
     (4) the one state is ONE write each way, and both writes live in
         runstate.js alone (arm: socketDied; clear: abandonRun) — the
         transports write neither (the full write-ownership pin is
         test_runstate_is_the_only_writer_of_the_lifecycle_fields).
 
+    BK-020 step 4: the TRANSITION half of (3) retired — the jsunit tier
+    executes it on the real modules and its checks are the pins now:
+
+      runstate.test.js "run_done heal (T17, P3): the event IS the verdict —
+          /live is NEVER asked (run_done can't be served by it)" (run_done
+          hands the entry point the server's OWN terminal word — the `true`
+          argument — and the terminal branch carries the rerenderHeal effect
+          before the verdict returns)
+      runstate.test.js "cold-join (T27, P4 identity): a batch the slot
+          cannot vouch for repairs via the ONE fetch — never a gap fill"
+          (the rerenderCold push under the screen-and-not-replaying guard,
+          carrying the batch's own terminal verdict as the discard
+          argument; its mid-replay arm) + "cold-join (T27, P4 identity): an
+          off-screen cold join repairs the STATE and renders NOTHING — the
+          screen half of the guard" (the screen arm).
+
     The probe exercises the run_done heal end-to-end; the visibilitychange and
     watchdog call sites and the no-ambient-flag shape are source-only.
 
-    Pinned in tests/test_conventions.py."""
+    Pinned in tests/test_conventions.py (wiring) + the named tier checks
+    (behaviour)."""
     root = _repo_root / "src/harness/gateway/webui"
     events = (root / "events.js").read_text()
     app = (root / "app.js").read_text()
@@ -1544,8 +2066,8 @@ def test_recovery_renders_arm_and_consume_the_discard_flag():
     assert "resyncRun" not in events and "resyncRun" not in app, gotcha(
         "replay-event-queue",
         "the old resyncRun entry point is back in a transport — Step 4 moved "
-        "the ONE tree to runstate.js's resyncVerdict (T27); a copy beside it "
-        "can drift",
+        "the ONE tree out of events.js (BK-034: it is resync.js's "
+        "resyncVerdict now, T27); a copy beside it can drift",
     )
     def _code(text: str) -> str:  # prose names the entry point everywhere
         text = re.sub(r"/\*.*?\*/", " ", text, flags=re.S)
@@ -1577,38 +2099,13 @@ def test_recovery_renders_arm_and_consume_the_discard_flag():
     )
     # (3) Heals state the discard at the call, not through an armed flag.
     # Step 4: the transition pushes the rerender EFFECT and the routers' fx
-    # maps bind the token to renderSession WITH the discard args — pin both
-    # halves (the push inside the terminal branch, the binding at the call).
-    assert re.search(r"resyncVerdict\(ev\.session_id, true, deps\)", resync) \
-        and re.search(r'verdict: "terminal"', resync), gotcha(
-        "replay-event-queue",
-        "run_done must hand the entry point the server's OWN terminal word "
-        '(resyncVerdict(id, true), verdict "terminal") — the event is the '
-        "verdict; re-asking /live can contradict it while the persisted heal "
-        "is due",
-    )
-    heal_branch = resync[resync.index("const effects = abandonRun(id);"):]
-    push_at = heal_branch.index('effects.push(["rerenderHeal", id])')
-    ret_at = heal_branch.index('verdict: "terminal"')
-    assert push_at < ret_at, gotcha(
-        "replay-event-queue",
-        "the persisted heal's terminal branch must carry the rerenderHeal "
-        "effect (renderSession(id, true) downstream) BEFORE returning the "
-        "terminal verdict — without it the completed turn's rerouted events "
-        "flush over the fresh replay (zombie .think, tail bubble) — the "
-        "thinking-block-vanish class",
-    )
-    assert re.search(
-        r"if \(ui\.sessionId === id && !deps\.isReplaying\(\)\) \{\s*"
-        r"effects\.push\(\[\"rerenderCold\", id, why === \"terminal\"\]\);",
-        resync,
-    ), gotcha(
-        "replay-event-queue",
-        "the cold join must push its rerenderCold effect under the "
-        "screen-and-not-replaying guard, carrying the batch's own terminal "
-        "verdict as the discard argument — a terminal batch's rerouted tail "
-        "races the join (second-device heals)",
-    )
+    # maps bind the token to renderSession WITH the discard args. BK-020
+    # step 4 retired the PUSH half into the tier — the run_done `true` arg
+    # and the rerenderHeal-before-return sit in the T17 heal check, the
+    # guarded rerenderCold push in the two T27 cold-join checks (all named
+    # in the docstring; red-proven N1-N4, scratch/bk020/redproofs.txt). The
+    # BINDING half stays: the fx maps live in app.js/events.js, DOM-at-
+    # import — the tier structurally cannot see them.
     for transport in (events, app):  # both fx maps state the discard at the binding
         assert re.search(
             r"rerenderHeal:\s*\(id\) =>\s*renderSession\(id, true, true\)", transport
@@ -1625,15 +2122,23 @@ def test_recovery_renders_arm_and_consume_the_discard_flag():
     # abandonRun) — and after Step 4 BOTH live in runstate.js alone. The
     # exhaustive no-stray-writes claim is the dedicated pin below; this is the
     # Step-7 shape's successor: one owner, not scattered sites.
-    assert runstate.count("ui.resync = null;") == 1, gotcha(
+    # multi-chat-stop: ui.resync is a MAP keyed by session (two dropped streams
+    # recover independently) — the arm is an ENTRY write, the clear an entry
+    # delete, and the map itself is never reassigned outside state.js.
+    assert runstate.count("delete ui.resync[") == 1, gotcha(
         "replay-event-queue",
         "abandonRun is THE owner of ui.resync's clear — scattered clears are "
         "how pendingChat/catchingUp drifted apart",
     )
-    assert runstate.count("ui.resync = {") == 1, gotcha(
+    assert len(re.findall(r"ui\.resync\[[^\]]+\] = \{", runstate)) == 1, gotcha(
         "replay-event-queue",
         "socketDied (T15) is THE arming site of ui.resync — a second arm is a "
         "second recovery-state producer",
+    )
+    assert "ui.resync =" not in runstate, gotcha(
+        "replay-event-queue",
+        "ui.resync is reassigned whole — a single-slot write would overwrite "
+        "another chat's recovery (multi-chat-stop: entries only)",
     )
     assert "ui.resync =" not in events and "ui.resync =" not in app, gotcha(
         "replay-event-queue",
@@ -1655,14 +2160,40 @@ def test_resume_branches_on_live_not_the_capped_sessions_page():
     (stale through the done→_reap tick) and an off-page live run reads as
     ABSENT on that page; either lie armed a mid-call PERSISTED-store render
     that wipes the on-screen partial head (probe_live's partial-head-
-    survives; decisions 2026-10-17 amended). Source pin: browser behaviour,
-    no JS tier — the probe covers the resume path end-to-end.
+    survives; decisions 2026-10-17 amended).
 
-    Pinned in tests/test_conventions.py."""
+    BK-020 step 4: the verdict TREE retired — the jsunit tier executes
+    resync.js on the real modules and its checks are the pins now:
+
+      runstate.test.js "T27 (P1+P2): the branch is `active` ITSELF — an
+          inactive answer that carries a seq is still terminal, never live"
+          (the branch keys on `active` itself, never on seq presence)
+      runstate.test.js "verdict tree (T27, P1+P4): offline / missing /
+          stale are side-effect-free" + "watchdog (T21, P2 §10.4): a tick
+          RETURNS the verdict and holds NO timer state" (the ONE tree
+          answers offline / missing / terminal; folding ANY verdict into
+          another reddens their eqs)
+      runstate.test.js "resume (T20→T27 gap-fill, P1): the ring tail paints
+          into the EXISTING DOM, watermarked from the response's own seq"
+          (the gap-fill paint suppressed mid-replay by the injected
+          isReplaying dep — this pin's last assert reduced to the
+          events.js supply half it cannot see)
+
+    What stays below is the transport wiring the tier structurally cannot
+    see (events.js is DOM-at-import): the capped page stays dead, fetchLive
+    is INJECTED and never called, and the isReplaying predicate is supplied.
+
+    Pinned in tests/test_conventions.py (wiring) + the named tier checks
+    (behaviour); the resume path end-to-end by probe_live."""
     root = _repo_root / "src/harness/gateway/webui"
     events = (root / "events.js").read_text()
-    # BK-034: the entry point moved verbatim from runstate.js to resync.js.
-    runstate = (root / "resync.js").read_text()
+    # The two SUPPLY pins below read RUN_DEPS's literal, comments stripped: a
+    # dep named in an import line OR in a comment inside the bag is not a
+    # bound key. The bare-substring form stayed green with the dep deleted
+    # from the bag (O1, step 5) and, without the strip, a `/* fetchLive, */`
+    # left in its place fools a raw regex just as silently.
+    _bag_block = re.search(r"const RUN_DEPS = \{(.*?)\};", events, re.S)
+    bag = re.sub(r"/\*.*?\*/|//[^\n]*", " ", _bag_block.group(1)) if _bag_block else ""
     assert "sessions.find(" not in events, gotcha(
         "resume-live-predicate",
         "events.js consults the /api/sessions page for run liveness again — "
@@ -1673,116 +2204,34 @@ def test_resume_branches_on_live_not_the_capped_sessions_page():
     # Step 7: both verdict sites run through ONE entry point, which asks /live
     # once, through fetchLive (replay.js: /live at OUR watermark), and
     # branches on the response's `active`, not on a row. BK-019 Step 4: the
-    # entry point is runstate.js's resyncVerdict (T27) — the transport hands
-    # the fetch in via RUN_DEPS, so the /live ASK and the `active` branch are
-    # scanned in runstate.js; events.js keeps the timer and the dep wiring.
-    assert "fetchLive" in events and events.count("fetchLive(") == 0, gotcha(
+    # entry point is resync.js's resyncVerdict (T27) — the transport hands
+    # the fetch in via RUN_DEPS and never calls it. BK-020 step 4: the ASK,
+    # the `active` branch and the verdict tree inside resync.js are the
+    # tier's (docstring list); what the tier cannot see is that the
+    # transport supplies the dep and keeps its hands off the call. Step 5:
+    # the supply half anchors on the BAG — the name in RUN_DEPS, not merely
+    # an import (the bare-substring form stayed green with the dep deleted
+    # from the bag; same class as the isReplaying fix below).
+    assert re.search(r"\bfetchLive\b", bag) \
+            and events.count("fetchLive(") == 0, gotcha(
         "resume-live-predicate",
-        "events.js must INJECT fetchLive (RUN_DEPS) and never call it — the "
+        "events.js must SUPPLY fetchLive in RUN_DEPS and never call it — the "
         "ask is the entry point's; a transport-side call is a second tree",
     )
-    assert re.search(r"if \(res\.active === true\)", runstate), gotcha(
+    # A gap-filled batch must not paint over an in-flight replay. The GUARD's
+    # behaviour (mid-replay suppresses the paint effect) is the gap-fill
+    # check named in the docstring — red-proven N7; BK-020 step 4 retired
+    # the resync.js string-match conjunct of this pin. What stays is the
+    # supply half: events.js must hand the transition the REAL predicate —
+    # the name in RUN_DEPS, not merely an import (the bare-substring form
+    # stayed green with the dep deleted from the bag; the bag read above is
+    # comment-stripped for the same reason).
+    assert re.search(r"\bisReplaying\b", bag), gotcha(
         "resume-live-predicate",
-        "the resync's still-mid-call branch must key on /live's `active` "
-        "predicate — anything else re-renders the store mid-call",
-    )
-    heal = runstate[runstate.index("export async function resyncVerdict"):]
-    assert 'verdict: "offline"' in heal and 'verdict: "missing"' in heal \
-        and 'verdict: "terminal"' in heal, gotcha(
-        "resume-live-predicate",
-        "the entry point's fallthrough — unreachable / pre-/live server / "
-        "ended-run — must stay ONE tree: no `active:true` and no live answer "
-        "means the persisted heal (or ask again), never a row lookup",
-    )
-    # A gap-filled batch must not paint over an in-flight replay: the guard
-    # reads the injected dep inside the transition, and the transport supplies
-    # the real predicate.
-    assert "deps.isReplaying()" in runstate and "isReplaying" in events, gotcha(
-        "resume-live-predicate",
-        "gap-fill needs the isReplaying() guard — painting a /live batch "
-        "above a renderSession replay races the atomic swap",
-    )
-
-
-def test_gap_fill_dedupes_by_painted_not_scalar_cutoff():
-    """pwa-accurate-resume Step 6 dedupe rule (probe_live's no-duplicate-words):
-    a replay batch may skip ONLY what this DOM actually painted. The high-water
-    mark (slot.water) is the request's `since`; it is NEVER the batch's skip
-    test — the batch legitimately carries a seq BELOW the mark (the live stream
-    skipped that word and the batch is its only source; a `seq <= last-seen`
-    cutoff silently drops it). Also pinned: seq-LESS events (background runs
-    share /api/events) pass through the dedupe gate untouched — "no seq" ≠
-    "old". And the watermark the client resends is a server-issued `seq` —
-    live.seq — never live.since.
-
-    Pinned in tests/test_conventions.py."""
-    replay = (_repo_root / "src/harness/gateway/webui/replay.js").read_text()
-    gate = replay[replay.index("export function alreadyPainted"):]
-    gate = gate[:gate.index("export function markPainted")]
-    assert re.search(r"ev\.seq == null\) return false", gate), gotcha(
-        "resume-seq-dedupe",
-        "the dedupe gate must PASS seq-less events through — background-run "
-        "events on /api/events carry no seq and treating that as 'old' eats them",
-    )
-    assert "s.painted" in gate and "ev.seq >= lo" in gate, gotcha(
-        "resume-seq-dedupe",
-        "alreadyPainted must test the PAINTED intervals, not the high-water "
-        "mark — a scalar `seq <= last-seen` cutoff drops the gap-fill word "
-        "that sits below a later live event's seq (no-duplicate-words)",
-    )
-    assert "s.water" not in gate, gotcha(
-        "resume-seq-dedupe",
-        "the membership test must not read the watermark — the moment the skip "
-        "test consults the high-water mark, no-duplicate-words regresses",
-    )
-    # seq space is RUN-LOCAL: a new run's seq 1 must not read as painted by
-    # the previous run's intervals, or its first events are swallowed whole
-    # (the gate checks BEFORE markPainted's reset).
-    assert "ev.run_id !== s.runId" in gate, gotcha(
-        "resume-seq-dedupe",
-        "alreadyPainted must answer 'no' for an event from a DIFFERENT run — "
-        "seq restarts at 1 per run, so a new run's early events otherwise sit "
-        "inside the old run's painted intervals and are dropped unseen",
-    )
-    assert "syncRun(id, s, ev.run_id)" in replay, gotcha(
-        "resume-seq-dedupe",
-        "markPainted must reset the slot on a run_id change (syncRun): an old "
-        "run's watermark would ask the new run to skip its own first events",
-    )
-    fill = replay[replay.index("export function paintGapFill"):]
-    assert re.search(
-        r"if \(!RENDERED\[ev\.type\] \|\| alreadyPainted\(id, ev\)\) continue;\s*"
-        r"paint\(ev\);\s*markPainted\(id, ev\);",
-        fill,
-    ), gotcha(
-        "resume-seq-dedupe",
-        "the gap-fill loop must skip by alreadyPainted, paint through the "
-        "injected raw painter (transcript's paintStream — render state stays "
-        "private there), and mark only what it painted; bookkeeping types stay "
-        "unmarked for the live handler",
-    )
-    # The normal reopen's flush obeys the same rule: a rerouted event that
-    # sits in BOTH the /messages join's tail and the replay buffer paints once.
-    flush = replay[replay.index("export function flushBuffered"):]
-    assert re.search(
-        r"if \(alreadyPainted\(id, ev\)\) continue;\s*"
-        r"markPainted\(id, ev\);\s*dispatch\(ev\);",
-        flush,
-    ), gotcha(
-        "resume-seq-dedupe",
-        "flushBuffered must skip an event the /messages live join already "
-        "painted — join-then-flush double-paints it on every reconnect-reopen",
-    )
-    # The watermark the client resends is live.seq — never live.since.
-    join = replay[replay.index("export function consumeLiveJoin"):]
-    assert re.search(r"live\.seq > s\.water\) s\.water = live\.seq", join) and not re.search(
-        r"s\.water = live\.since", join
-    ), gotcha(
-        "resume-seq-dedupe",
-        "the client watermark is live.seq (the run's last issued number); "
-        "live.since is the SERVER's persisted join point — sending it re-asks "
-        "the whole tail (and seqs restart at 1 per run, so it rots across "
-        "runs anyway)",
+        "events.js must SUPPLY the isReplaying dep — the transition's "
+        "gap-fill guard reads it from the bag; without the real predicate a "
+        "/live batch paints above a renderSession replay and races the "
+        "atomic swap",
     )
 
 
@@ -1791,79 +2240,55 @@ def test_run_identity_rule_batches_cold_join_and_terminal_runs_are_ignored():
     faces, one rule): a slot vouches for exactly ONE run, and BATCH resync may
     only paint what the slot vouches for.
 
-    (1) A /live batch naming a DIFFERENT run than the slot (my run ended,
-    another started — possibly on another device), meeting a PROVISIONAL slot
-    (an empty-tail join names no run), or naming a TERMINAL run (run_done
-    passed it): gap-filling would skip the new run's head (my watermark is out
-    of its seq space) or repaint over my own head — so the ONE batch-resync
-    path (Step 7's resyncRun, BK-019 Step 4: runstate.js's resyncVerdict T27,
-    fed by the resume AND the watchdog tick) must cold-join instead: the one
-    sanctioned fetch, renderSession's live join (the rerenderCold effect,
-    bound by the routers' fx maps), its discard stated as the terminal verdict
-    the batch itself carries.
-    (2) A slot reset MARKS THE DISPLACED RUN TERMINAL (syncRun choke point +
-    observed run_done stamps it), and a terminal run's events never touch the
-    slot — the carried "stopped detached run publishes `title` after
-    run_done" case must relabel the picker without wiping a newer run's
-    watermark (probe_live's late-old-run-title).
-    (3) An empty-tail join leaves a PROVISIONAL slot with NO marks and NO
-    watermark: unattributed marks would swallow a new run's seq 1..N — token
-    loss, the worst failure class.
-    (4) /live 404 = an agentd predating the route (deploy-day skew): the
-    {missing:true} sentinel makes the watchdog STOP probing (deterministic,
-    not an outage — network-nulls keep retrying) and never store-render (an
-    agentd this old has no live join, so that render is the lossy path).
+    BK-020 step 3: the BEHAVIOURAL half of this pin retired — the jsunit tier
+    executes these rules on the real modules, and its checks are the pins now:
 
-    Pinned in tests/test_conventions.py; faces (1)/(2) behaviourally by
-    probe_live's second-device-run / late-old-run-title scenarios."""
+      replay.test.js   "watermark: run-scoped — a new run's seq restarts, the
+          old run's numbers reset" (a slot reset marks the displaced run
+          terminal) · "terminal: a terminal run's events never touch the slot
+          (the late-title guard)" (markPainted's choke-point refusal) ·
+          "cold-join: an EMPTY batch whose seq is below my watermark cannot
+          be my run" (the monotonicity witness) · "watermark: raiseWatermark
+          takes server seqs only — monotone, no slot creation" ·
+          "cold-join: a PROVISIONAL (empty-tail join) slot vouches for
+          nothing" + "terminal: a join payload from a run that ended DURING
+          the fetch still attributes" + "watermark: the /messages live join
+          waters at the response seq, NEVER at since" (face 3: provisional
+          slot, named-tail head marking) · "fetch: /live 404 answers the
+          missing sentinel — a network null is the retry" (face 4).
+      runstate.test.js "run_done bookkeeping (T18/T19, P3): watched closes
+          the screen; other runs only stamp + reload" (run_done stamps its
+          run terminal) · "cold-join (T27, P4 identity): a batch the slot
+          cannot vouch for repairs via the ONE fetch — never a gap fill" (the
+          entry point routes ANY non-null joinReason to the one-fetch join,
+          stamps the displaced run terminal, pushes rerenderCold carrying the
+          batch's terminal verdict) · "cold-join (T27, P4 identity): an EMPTY
+          batch below my watermark cold-joins THROUGH the entry point — the
+          seq argument is load-bearing" · "verdict tree (T27, P1+P4): offline
+          / missing / stale are side-effect-free" (the "missing" verdict
+          translation).
+
+    What stays below is only the wiring the tier structurally cannot see (it
+    imports modules singly; events.js is DOM-at-import): the ONE
+    identity-verdict call site, the watchdog tick asking that same entry
+    point, the events.js fx binding that lands the cold join's render, and
+    the timer's missing-retry/stop shape.
+
+    Pinned in tests/test_conventions.py (wiring) + the named tier checks
+    (behaviour); faces (1)/(2) end-to-end by probe_live's second-device-run /
+    late-old-run-title scenarios."""
     root = _repo_root / "src/harness/gateway/webui"
-    replay = (root / "replay.js").read_text()
     events = (root / "events.js").read_text()
     runstate = (root / "runstate.js").read_text()
     # BK-034: the verdict half (T27 + its askers) moved verbatim to resync.js.
     resync = (root / "resync.js").read_text()
-    # (2) terminal marking at BOTH sources, and the guard at the choke point.
-    assert re.search(r"markRunDone\(id, s\.runId\)", replay), gotcha(
-        "resume-seq-dedupe",
-        "syncRun must mark the DISPLACED run terminal on a reset — a run whose "
-        "run_done died with the socket is proven over by its successor, and "
-        "only a terminal note stops its late events resetting a newer slot",
-    )
-    assert re.search(r"noteRunTerminal\(ev\.session_id, ev\.run_id\)", runstate), gotcha(
-        "resume-seq-dedupe",
-        "run_done must stamp its run terminal (it names the run that ended) — "
-        "the post-run_done title publisher is a known late event (BK-019: the "
-        "stamp lives in runstate's T18/T19; replay's markRunDone delegates)",
-    )
-    mark = replay[replay.index("export function markPainted"):]
-    mark = mark[: mark.index("\nexport function") if "\nexport function" in mark[1:] else len(mark)]
-    assert "isTerminalRun(id, ev.run_id)" in mark, gotcha(
-        "resume-seq-dedupe",
-        "markPainted must refuse a terminal run's events at the choke point — "
-        "one guard covers every sink and painter gate at once",
-    )
-    # (1) The ONE batch-resync path cold-joins on an unverifiable batch.
-    # Step 7 collapsed the two resync sites into resyncRun; BK-019 Step 4
-    # moved the entry point into runstate.js's resyncVerdict (T27): the
-    # identity verdict and its cold-join branch live in the transition, and
-    # EVERY trigger (resume, watchdog tick, run_done) decides there — so one
-    # branch covers what used to be two, and the pins below guard that a
-    # second batch path cannot grow back beside it.
-    assert re.search(
-        r"const why = deps\.joinReason\(id, res\.events, res\.seq\);\s*\n"
-        r"\s*if \(why\) \{",
-        resync,
-    ), gotcha(
-        "resume-seq-dedupe",
-        "the identity verdict must be replay.js's joinReason over the slot AND "
-        "the batch (run_id + the batch's `seq`), and the entry point must "
-        "route ANY non-null verdict to the one-fetch live join: the slot is "
-        "the only thing that knows which run its numbers describe, and "
-        "gap-filling across a seq restart silently drops the new run's head "
-        "(second-device case, quest goal). Passing `seq` is what catches the "
-        "EMPTY batch whose seq is below my watermark — a restarted run, not "
-        "'caught up'",
-    )
+    # The ONE batch-resync path: Step 7 collapsed the two resync sites into
+    # resyncRun; BK-019 Step 4 moved the entry point into resync.js's
+    # resyncVerdict (T27) — EVERY trigger (resume, watchdog tick, run_done)
+    # decides there. This pin guards that a second batch path cannot grow
+    # back beside it; the routing behaviour itself is runstate.test.js's
+    # "cold-join (T27, P4 identity): a batch the slot cannot vouch for
+    # repairs via the ONE fetch — never a gap fill".
     assert resync.count("joinReason(") == 1 and runstate.count("joinReason(") == 0 \
             and events.count("joinReason(") == 0, gotcha(
         "resume-seq-dedupe",
@@ -1873,96 +2298,76 @@ def test_run_identity_rule_batches_cold_join_and_terminal_runs_are_ignored():
         "tree grew back beside the entry point: the drift the Step-7 collapse "
         "exists to prevent",
     )
-    tick = events[events.index("export function armDetachWatchdog"):]
-    assert re.search(r"await watchdogTick\(RUN_DEPS\)", tick), gotcha(
+    # multi-chat-stop: the watchdog's TIMER moved to watch.js (events.js's
+    # cap) and runs PER dropped stream — events.js still hands it the bags.
+    watch = (root / "watch.js").read_text()
+    tick = watch[watch.index("export function watchDetached"):]
+    assert re.search(r"watchDetached\(id, RUN_DEPS, RUN_FX\)", events) \
+            and re.search(r"await watchdogTick\(id, deps\)", tick), gotcha(
         "resume-seq-dedupe",
         "the watchdog tick must ask the SAME entry point (runstate's "
         "watchdogTick → resyncVerdict) — its reroute may never have armed, "
         "and a run-mismatched batch must cold-join on that trigger exactly as "
         "it does on the resume",
     )
-    # Identity also has a monotonicity witness for an unnamed (empty) batch.
-    assert 'seq < water ? "mismatch" : null' in replay, gotcha(
-        "resume-seq-dedupe",
-        "joinReason must treat a batch seq BELOW my watermark as another run "
-        "(seq is monotonic per run): a short new run's empty batch would "
-        "otherwise stay invisible (second-device, seq restart)",
-    )
-    raise_body = replay[replay.index("export function raiseWatermark"):]
-    raise_body = raise_body[: raise_body.index("\nexport function")]
-    assert "slot(id)" not in raise_body, gotcha(
-        "resume-seq-dedupe",
-        "raiseWatermark must NOT create a slot: a missing slot means nothing "
-        "is attributed yet, and creating a provisional one WITH a watermark "
-        "is exactly the unattributed state the identity rule forbids",
-    )
-    # The cold-join branch (BK-019 Step 4: inside resyncVerdict, the render
-    # reaches the DOM through the routers' rerenderCold fx binding).
-    cjoin = resync[resync.index("if (why) {"):]
-    cjoin = cjoin[: cjoin.index("// verdictGapFill")]
-    assert "noteRunTerminal(id, slot.runId)" in cjoin and re.search(
-        r'effects\.push\(\["rerenderCold", id, why === "terminal"\]\);', cjoin
-    ) and re.search(
+    # The cold join's render reaches the DOM only through the routers' fx
+    # binding, and events.js is DOM-at-import — outside the tier. The
+    # BEHAVIOUR this binding lands (marking the displaced run terminal +
+    # pushing rerenderCold with the batch's own terminal verdict as the
+    # discard argument — Step 7: a parameter stated at the call, never an
+    # armed flag; a terminal batch's rerouted tail races the fetch) is pinned
+    # by runstate.test.js :: "cold-join (T27, P4 identity): a batch the slot
+    # cannot vouch for repairs via the ONE fetch — never a gap fill"
+    # (displacement stamp + the rerenderCold effect). BK-020 step 3 retired
+    # the resync.js string-match half of this pin.
+    assert re.search(
         r"rerenderCold:\s*\(id, terminal\) =>\s*renderSession\(id, terminal, true\)",
         events,
     ), gotcha(
         "resume-seq-dedupe",
-        "the cold join must mark the displaced run terminal itself (a "
-        "bookkeeping-only tail would leave the slot un-reset) and its render "
-        "must CARRY the batch's own terminal verdict as the discard argument "
-        "(Step 7: a parameter stated at the call, never an armed flag — "
-        "BK-019: stated in the rerenderCold binding) — a terminal batch's "
-        "rerouted tail races the fetch",
+        "events.js must bind rerenderCold to renderSession(id, terminal, true) "
+        "— the cold join's only route to the screen, carrying the batch's "
+        "terminal verdict as the discard argument stated at the call",
     )
-    # (3) provisional slot: empty-tail join holds nothing attributable.
-    assert re.search(
-        r"lastRun == null\) \{[\s\S]{0,600}?slot\(id\);\s*\n\s*return;", replay
-    ) and "for (let n = 1; n <= (live.since || 0); n++)" in replay, gotcha(
-        "resume-seq-dedupe",
-        "an empty-tail join must leave a PROVISIONAL slot (no head marks, no "
-        "watermark) — unattributed head marks answer 'painted' for a NEW run's "
-        "seq 1..N, which is token loss; the named-run head-marking stays",
-    )
-    assert re.search(
-        r"syncRun\(id, s, lastRun\);[\s\S]{0,700}?if \(s\.runId == null\) s\.runId = lastRun;",
-        replay,
-    ), gotcha(
-        "resume-seq-dedupe",
-        "a NAMED tail whose run went terminal during the fetch must still "
-        "attribute the fresh slot (the payload is the only witness) — else it "
-        "becomes provisional and takes live.seq as a watermark (face 3's "
-        "second seam; probe_live terminal-join-attribution)",
-    )
-    # (4) the missing-route sentinel, consumed by the watchdog only. After
-    # Step 7 the SENTINEL lives in replay.js's fetchLive and the STOP is the
-    # entry point's "missing" verdict read by the tick — pin both halves:
-    # the deterministic 404 verdict must survive to the timer, and only the
-    # spent retries may end the loop.
-    assert re.search(r"r\.status === 404\) return \{ missing: true \}", replay), gotcha(
-        "resume-live-predicate",
-        "fetchLive must distinguish 404 (agentd predates /live — deterministic) "
-        "from a network null (retry) — same retry forever, opposite cure",
-    )
-    heal = resync[resync.index("export async function resyncVerdict"):]
-    assert re.search(r'res\.missing\) return \{ verdict: "missing"', heal), gotcha(
-        "resume-live-predicate",
-        "the entry point must translate the sentinel into a distinct \"missing\" "
-        "verdict — folding it into \"offline\" makes the watchdog probe a server "
-        "that can never answer forever, and folding it into the terminal branch "
-        "store-renders on the agentd that has no live join (the lossy path)",
-    )
-    wd = events[events.index("detachTimer = setInterval"):]
+    # (4)'s TIMER half stays here (events.js interval body — DOM). The
+    # sentinel and its verdict translation are pinned by the tier:
+    # replay.test.js "fetch: /live 404 answers the missing sentinel — a
+    # network null is the retry" + runstate.test.js "verdict tree (T27,
+    # P1+P4): offline / missing / stale are side-effect-free".
+    wd = watch[watch.index("detachTimers.set(id, setInterval"):]
     assert re.search(
         r"tries < \d+ && \(verdict === \"live\" \|\| verdict === \"missing\"\)"
         r"[\s\S]{0,1200}?else if \(verdict === \"missing\"\) \{[\s\S]{0,160}?"
-        r"clearInterval\(detachTimer\)",
+        r"clearDetach\(id\)",
         wd,
-    ) and wd.count("clearInterval(detachTimer)") == 3, gotcha(
+    ) and wd.count("clearDetach(id)") == 3, gotcha(
         "resume-live-predicate",
         "the watchdog must retry the /detach POST while the missing-route "
         "sentinel might still be version skew, then STOP on it (run_done stays "
         "the healer) — a permanent probe loop against a server that will "
         "never answer is the worst of the three skew behaviours",
+    )
+
+
+def test_composer_gates_read_the_screens_claims_through_labelhealing():
+    """multi-chat-stop: the Send/Stop button is RESTATED only when a claim on
+    the screen changes, so app.js's two gates (click, submit) must (1) decide
+    by composerMode() — never the stale global dataset.mode that let chat A's
+    Stop block chat B's send — and (2) call labelHeals first, the safety net
+    for a missed restate. The jsunit tier wires its own subject, so only a
+    source pin sees the boot call sites."""
+    app = (_repo_root / "src/harness/gateway/webui/app.js").read_text()
+    code = re.sub(r"(?m)^\s*//.*$|/\*[\s\S]*?\*/", " ", app)
+    assert code.count("labelHeals(e, composerMode())") == 2, gotcha(
+        "composer-screen-scoped",
+        "both the Send click and the form submit must heal a label that "
+        "disagrees with composerMode() before deciding",
+    )
+    gates = code[code.index("sendBtn.addEventListener"):code.index("const choice = chatChoice()")]
+    assert "dataset.mode" not in gates, gotcha(
+        "composer-screen-scoped",
+        "a gate reads the global button mode again — one chat's Stop would "
+        "block (or be pressed from) another chat's screen",
     )
 
 
@@ -1990,13 +2395,19 @@ def test_runstate_is_the_only_writer_of_the_lifecycle_fields():
     # map-shaped like liveSeq/liveDone, so it rides their entry rules too.
     # BK-034 adds ui.observed (the third Stop source, T30/T31/T06 arm, the
     # terminals clear) — object-shaped like resync, so it rides those rules.
-    fields = r"(resync|liveTurn|liveSeq|liveDone|bgLive|observed)"
+    # multi-chat-stop: ui.resync became a session-keyed MAP (entry rules, like
+    # bgLive) and ui.liveTurn the ARRAY ui.liveTurns — its in-place mutators
+    # are writes too, and so is a router writing its stream's turn object
+    # (ctx.turn: the latch and the session frame are transitions, T03/T02).
+    fields = r"(resync|liveTurns|liveSeq|liveDone|bgLive|observed)"
     bans = [
         (rf"ui\.{fields}\s*=(?!=)", "direct assignment"),
-        (rf"ui\.(liveSeq|liveDone|bgLive)\s*\[[^\]]*\]\s*=(?!=)", "slot-entry write"),
-        (rf"delete\s+ui\.(liveSeq|liveDone|bgLive)\s*\[", "slot-entry delete"),
-        (rf"ui\.bgLive\s*\[[^\]]*\]\s*(\?\.)?\.\w+\s*=(?!=)", "mark field write"),
-        (rf"ui\.(resync|liveTurn|observed)\s*(\?\.)?\.\w+\s*=(?!=)", "nested field write"),
+        (rf"ui\.(liveSeq|liveDone|bgLive|resync)\s*\[[^\]]*\]\s*=(?!=)", "slot-entry write"),
+        (rf"delete\s+ui\.(liveSeq|liveDone|bgLive|resync)\s*\[", "slot-entry delete"),
+        (rf"ui\.(bgLive|resync)\s*\[[^\]]*\]\s*(\?\.)?\.\w+\s*=(?!=)", "mark field write"),
+        (rf"ui\.(liveTurns|observed)\s*(\?\.)?\.\w+\s*=(?!=)", "nested field write"),
+        (r"ui\.liveTurns\s*\.\s*(push|pop|shift|unshift|splice|sort|reverse|fill)\s*\(", "array mutation"),
+        (r"\.turn\.(session|detached)\s*=(?!=)", "turn field write"),
     ]
 
     def strip(text: str) -> str:  # comments carry design prose about writes
@@ -2022,8 +2433,8 @@ def test_runstate_is_the_only_writer_of_the_lifecycle_fields():
     # maps are written through their entry form (`ui.liveSeq[id] = …`).
     rs = strip((root / "runstate.js").read_text())
     own = {
-        "resync": r"ui\.resync\s*=(?!=)",
-        "liveTurn": r"ui\.liveTurn\s*=(?!=)",
+        "resync": r"ui\.resync\s*\[[^\]]*\]\s*=(?!=)",
+        "liveTurns": r"ui\.liveTurns\s*=(?!=)",
         "liveSeq": r"ui\.liveSeq\s*\[[^\]]*\]\s*=(?!=)",
         "liveDone": r"ui\.liveDone\s*\[[^\]]*\]\s*=(?!=)",
         "bgLive": r"ui\.bgLive\s*\[[^\]]*\]\s*=(?!=)",
@@ -2053,7 +2464,7 @@ def test_webui_state_fields_are_declared_where_read():
         "field vocabulary must stay one parseable declaration",
     )
     declared = set(re.findall(r"(?m)^\s+(\w+):", decl.group(1)))
-    assert {"sessionId", "resync", "liveTurn", "liveSeq", "liveDone", "bgLive",
+    assert {"sessionId", "resync", "liveTurns", "liveSeq", "liveDone", "bgLive",
             "observed"} <= declared, gotcha(
         "state-declared-fields",
         f"the ui declaration lost a lifecycle field; found {sorted(declared)}",
@@ -2083,8 +2494,9 @@ def test_both_fxs_bind_every_effect_token_runstate_emits():
     token is wiring drift that must never reach a runtime event nobody
     rehearsed."""
     root = _repo_root / "src/harness/gateway/webui"
-    # BK-034: the table spans runstate.js + resync.js (its verdict half).
-    rs = "\n".join((root / f).read_text() for f in ("runstate.js", "resync.js"))
+    # BK-034: the table spans runstate.js + resync.js (its verdict half);
+    # BK-057 added observe.js (its observe entry half, the cap split).
+    rs = "\n".join((root / f).read_text() for f in ("runstate.js", "resync.js", "observe.js"))
     rs = re.sub(r"(?m)^\s*//.*$", " ", rs)
     rs = re.sub(r"/\*.*?\*/", " ", rs, flags=re.S)
     tokens = set(re.findall(r'\["([A-Za-z][A-Za-z0-9]*)"', rs))
@@ -2146,7 +2558,7 @@ def test_transport_routers_route_lifecycle_through_runstate():
         return re.sub(r"(?m)^\s*//.*$", " ", code)
 
     chat = body("app.js", "function handleChatEvent", "/* ---- client timezone")
-    runs = body("events.js", "function handleRunEvent", "// `chatWorkPending`")
+    runs = body("events.js", "function handleRunEvent", "// The auto-open gate's composerMode()")
     for name, code in (("handleChatEvent", chat), ("handleRunEvent", runs)):
         assert "applyEffects(" in code, gotcha(
             "router-purity",
@@ -2222,20 +2634,28 @@ def test_deps_bags_supply_every_member_the_transitions_read():
     rule: for every transition called with a given bag, all `deps.<k>` reads
     inside that transition must be keys of that bag."""
     root = _repo_root / "src/harness/gateway/webui"
-    # BK-034: transitions live in runstate.js + resync.js (the verdict half).
-    rs = "\n".join((root / f).read_text() for f in ("runstate.js", "resync.js"))
+    # BK-034: transitions live in runstate.js + resync.js (the verdict half);
+    # BK-057 added observe.js (the observe entry half — deps-free like the
+    # rest of that half's entries, so the tuple is about scan COVERAGE).
+    rs = "\n".join((root / f).read_text() for f in ("runstate.js", "resync.js", "observe.js"))
 
     def deps_reads(fn: str) -> set[str]:
         start = rs.index(f"export function {fn}(") if f"export function {fn}(" in rs \
             else rs.index(f"export async function {fn}(")
         end = rs.index("\n}", start)
         return set(re.findall(r"\bdeps\.(\w+)", rs[start:end]))
+    # multi-chat-stop: watchDetached (watch.js) is a timer, not a transition —
+    # it reads no deps itself and hands the bag to watchdogTick (→ T27).
+    rs_deps_reads = deps_reads
+
+    def deps_reads(fn: str) -> set[str]:  # noqa: F811 — the timer hop
+        return rs_deps_reads("watchdogTick" if fn == "watchDetached" else fn)
 
     # Which transition each router calls with which bag (last arg = the bag).
     calls = {
         "app.js": (("paintChat", "CHAT_DEPS"),),
         "events.js": (("paintRerouted", "RUN_DEPS"), ("runDoneHeal", "RUN_DEPS"),
-                      ("visibleResume", "RUN_DEPS"), ("watchdogTick", "RUN_DEPS")),
+                      ("visibleResume", "RUN_DEPS"), ("watchDetached", "RUN_DEPS")),
     }
     bags = {
         "CHAT_DEPS": ("app.js", "CHAT_DEPS"),
@@ -2289,7 +2709,8 @@ def test_deps_bags_supply_every_member_the_transitions_read():
     events_src = (root / "events.js").read_text()
     watch_src = (root / "watch.js").read_text()
     assert re.search(r"watchObserved\(RUN_DEPS, RUN_FX\)", events_src) \
-            and re.search(r"observeTick\(deps\)", watch_src), gotcha(
+            and re.search(r"observeTick\(deps\)", watch_src) \
+            and re.search(r"watchdogTick\(id, deps\)", watch_src), gotcha(
         "deps-bag-completeness",
         "the observe watch no longer hands events.js's RUN_DEPS through "
         "watch.js to observeTick — this pin's call chain went stale; re-point it",
@@ -2303,32 +2724,33 @@ def test_deps_bags_supply_every_member_the_transitions_read():
 
 def test_recover_debug_capture_reads_on_the_phone():
     """The ?recoverdebug=1 on-device capture exists for the iPhone's Safari /
-    WebKit, and two details decide whether it is usable there:
-    (1) Error.stack frames read `fn@url:line:col` — NOT V8's `at fn (url)`
-    (measured with the bundled jsc). The pump's frame filter was copied from
-    the Chromium probe's logLine, which is V8-only: on the phone it dropped
-    every frame, leaving the CALLER — the one column the capture was upgraded
-    to collect — empty. (2) A default <pre> is `white-space: pre`, and a stack
-    line is a long URL: on a phone it widens #chat-log into a sideways scroller
-    (the card-swing gotcha) and the trace cannot be read. Both are pinned here
-    because the browser tier cannot see them (Chromium-only probe).
+    WebKit, and what stays pinned here is the DOM half the browser tier
+    cannot see (Chromium-only probe):
+    (1) A default <pre> is `white-space: pre`, and a stack line is a long
+        URL: on a phone it widens #chat-log into a sideways scroller (the
+        card-swing gotcha) and the trace cannot be read.
+    (2) The BK-022 arming premises: the arm reads ONLY the launch URL (the
+        debug manifest's start_url is what puts ?recoverdebug=1 there; a
+        second arming source, or one that reads anything else, silently
+        breaks the icon path), and the pump's per-tick re-ensure is what
+        survives resetTranscript() wiping the <pre> (BK-019's board note) —
+        the re-arm must live INSIDE the 2 s interval body, not merely at
+        boot.
 
-    Pinned in tests/test_conventions.py."""
-    # BK-023 Step 2 moved the frame filter verbatim from app.js's capLine into
-    # trace.js's renderEntry (the capture's formatter now lives behind the
-    # DOM-free jsunit tier's reach of app.js's 420-line cap). The guarantee is
-    # "the filter exists and accepts both dialects" — re-pointed to its home.
-    trace = (_repo_root / "src/harness/gateway/webui/trace.js").read_text()
-    assert re.search(
-        r'\.filter\(\(s\) => \(s\.startsWith\("at "\) \|\| s\.includes\("@"\)\)',
-        trace,
-    ), gotcha(
-        "recoverdebug-webkit-stack",
-        "the on-device capture's stack-frame filter (trace.js renderEntry) is "
-        "V8-only, gone, or left trace.js — Safari/WebKit frames "
-        "(`fn@url:line:col`) are dropped, so ?recoverdebug=1 shows the "
-        "diagnostic entries with no caller on the very device it was built for",
-    )
+    BK-020 step 4 retired the THIRD detail — the pump's stack-frame filter
+    accepting BOTH dialects: WebKit's `fn@url:line:col` as well as V8's
+    `at fn (url)` (the filter was copied V8-only from the Chromium probe's
+    logLine; on the phone it dropped every frame, leaving the CALLER — the
+    one column the capture was upgraded to collect — empty). BK-023 Step 2
+    had moved it verbatim into trace.js's renderEntry; trace.js is
+    tier-admitted and trace.test.js executes the rule: "frames: V8 dialect
+    (at fn (url)) renders the caller chain, tlog frame dropped" + "frames:
+    JSC dialect (fn@url:line:col) renders the caller chain, tlog frame
+    dropped" (drop the `@` clause and the JSC test's caller-chain checks go
+    red, V8 stays green — red-proof N8, scratch/bk020/redproofs.txt).
+
+    Pinned in tests/test_conventions.py (DOM shape) + trace.test.js (the
+    frame filter)."""
     app = (_repo_root / "src/harness/gateway/webui/app.js").read_text()
     events = (_repo_root / "src/harness/gateway/webui/events.js").read_text()
     assert re.search(
@@ -2372,6 +2794,79 @@ def test_recover_debug_capture_reads_on_the_phone():
         "the 2 s pump no longer re-arms inside its body — after "
         "resetTranscript() wipes the <pre> the capture never returns: the "
         "trace dies mid-run on the suspend/resume case it exists to record",
+    )
+
+
+def test_recover_debug_copy_button_rides_the_pump():
+    """The capture's Copy button (trace_copy.js) — the trace leaves the device
+    by paste instead of by screenshot — carries the same wipe contract as the
+    <pre> it copies: resetTranscript() clears #chat-log, so the button must be
+    re-ensured INSIDE the pump's per-tick re-arm (a boot-time-only creation
+    dies on the first suspend/resume re-render, leaving the capture
+    uncopyable exactly when it holds the evidence). And it is a focusable
+    control: under 16px iPad Safari zooms the page on tap (the webui input
+    rule).
+
+    Pinned in tests/test_conventions.py (DOM shape the browser tier cannot
+    see); the clipboard payload's shape is trace.test.js's copyPayload."""
+    app = (_repo_root / "src/harness/gateway/webui/app.js").read_text()
+    copy = (_repo_root / "src/harness/gateway/webui/trace_copy.js").read_text()
+    pump = re.search(r"setInterval\(\(\) => \{\s*const pre = ([\s\S]*?)\}, 2000\);", app)
+    assert pump and "copyButton(pre)" in pump.group(1), gotcha(
+        "recoverdebug-copy-button",
+        "app.js's 2 s pump no longer re-ensures the Copy button beside the "
+        "capture <pre> — after resetTranscript() wipes #chat-log the trace "
+        "can never be copied off the device again, at exactly the moment it "
+        "holds the evidence",
+    )
+    assert re.search(r'btn\.style\.fontSize = "16px"', copy), gotcha(
+        "recoverdebug-copy-button",
+        "the Copy button lost its 16px font-size — a focusable control under "
+        "16px makes iPad Safari zoom the page on tap (the webui input rule)",
+    )
+
+
+def test_codecopy_handler_is_wired_at_app_boot():
+    """BK-056 Step 3: `wireCodeCopy()` must be CALLED at app.js boot. The
+    delegated listener is the only path from a Copy tap to the clipboard, and
+    the jsunit tier cannot see this wiring: codecopy.test.js calls
+    wireCodeCopy() itself, so its own checks stay green with every Copy
+    button on the page dead — measured 2026-11-20, deleting the boot call left
+    `pytest tests/test_jsunit.py tests/test_conventions.py` fully green. (The
+    import half is the sibling-import pin's job; a call without its import
+    would throw at boot and red there.) A column-0 call is the shape, matching
+    app.js's boot block (`autosizeInput(); initAttach(); …`); the call is
+    idempotent by fn-reference dedupe (codecopy.test.js drives the double
+    call), so only its presence is load-bearing, not its count.
+
+    Pinned in tests/test_conventions.py."""
+    app = (_repo_root / "src/harness/gateway/webui/app.js").read_text()
+    assert re.search(r"^wireCodeCopy\(\);", app, re.M), gotcha(
+        "codecopy-wiring",
+        "app.js no longer calls wireCodeCopy() at boot — the delegated Copy "
+        "handler never attaches, so every fenced block's Copy button is dead "
+        "while the jsunit tier (which wires the module itself) and the chrome "
+        "smoke stay green",
+    )
+
+
+def test_effort_picker_is_wired_at_app_boot():
+    """effort-areas step 4: `wirePicker()` must be CALLED at app.js boot. It
+    is the only thing that points chatChoice() at #chat-effort and applies the
+    saved pick / /api/health's chat_effort; without it every send carries no
+    effort (the server's chat area) whatever the select shows, and the
+    picker's change handler never saves. picker.test.js calls wirePicker()
+    itself, so the jsunit tier stays green with the boot call gone (the
+    codecopy-wiring precedent, BK-056). Column 0 = app.js's boot block, and
+    the bare call = the defaults (the real select, the real /api/health).
+
+    Pinned in tests/test_conventions.py."""
+    app = (_repo_root / "src/harness/gateway/webui/app.js").read_text()
+    assert re.search(r"^wirePicker\(\);", app, re.M), gotcha(
+        "picker-wiring",
+        "app.js no longer calls wirePicker() at boot — the effort picker is "
+        "dead: sends carry no effort and picks are never saved, while the "
+        "jsunit tier (which wires the module itself) stays green",
     )
 
 
@@ -2722,4 +3217,143 @@ def test_composer_doc_chips_are_display_only():
         "doc-chip-display-only",
         "composer doc chip no longer renders the picked filename as plain "
         "text via el() (textContent) — re-check the XSS/display-only rules",
+    )
+
+
+_CALC_SCAN_FILES = ("src/harness/tools/calculator.py", "src/harness/tools/_calc_eval.py")
+_CALC_SCAN_NEEDLES = ("eval(", "exec(", "compile(", "__import__")
+
+
+def test_calculator_modules_never_contain_dynamic_execution():
+    """The calculator evaluates model-authored text, so its two production
+    modules must contain no path from text to executable code: no eval(, no
+    exec(, no compile(, no __import__ anywhere in them. Arithmetic goes only
+    through the whitelist walk over ast.parse(mode="eval") in _calc_eval
+    (decisions 2026-11-17: safe parse-tree arithmetic, never the dynamic-
+    execution builtins).
+
+    Scope is exactly those two files, scanned as raw source — tests are OUT
+    on purpose (the rejection corpus in tests/test_calculator.py necessarily
+    carries the needle strings as input fixtures). The scan is a deliberate
+    HAIR TRIGGER: the modules' contract is that the forbidden names never
+    appear at all, so a future comment that spells out eval() trips this pin
+    too. That is the intended behaviour — fix the comment's wording, not the
+    pin (_calc_eval's docstring already avoids the names for exactly this
+    reason). A renamed or deleted file fails the read outright
+    (FileNotFoundError), so the scan can never go vacuously green.
+
+    Pinned in tests/test_conventions.py."""
+    hits = [
+        f"{rel} contains {needle!r}"
+        for rel in _CALC_SCAN_FILES
+        for needle in _CALC_SCAN_NEEDLES
+        if needle in (_repo_root / rel).read_text()
+    ]
+    assert not hits, gotcha(
+        "calc-no-eval",
+        "a calculator production module grew a dynamic-execution builtin "
+        f"({'; '.join(hits)}). Model-authored text must never reach executable "
+        "code: extend the _calc_eval whitelist instead (decisions 2026-11-17). "
+        "If the hit is only a COMMENT naming the builtin, reword the comment — "
+        "this pin is a hair trigger on purpose so a grep for these names in "
+        "the calculator modules stays empty"
+    )
+
+
+def test_calculator_is_always_on_not_grouped():
+    """The grouping outcome, locked (plan calculator-tool): `calculator` is
+    deliberately NOT in GROUP_TOOLS — it joins the always-on everyday class
+    in core/tool_groups.py (web_search/web_fetch, weather, notify). A grouped
+    calculator costs two extra model round trips per sum (load_tools, then
+    call_tool), cancelling the cheap-ungated-math edge that is the tool's
+    whole reason to exist.
+
+    The agreed way to change this is the prompt-budget tripwire: measure the
+    definition with `uv run python scripts/prompt_budget.py --per-tool` (POST
+    /tokenize over json.dumps({name, description, parameters})); the 2026-11-18
+    measurement is 188 tokens against the 200 cap. If it ever exceeds 200,
+    add "calculator": "calc" to GROUP_TOOLS plus a GROUP_DESCRIPTIONS line
+    and amend this pin IN THE SAME CHANGE with the new number. Grouping it
+    for any other reason re-opens that decision. The second assert reads the
+    real group_of(), so a future deferrable flag plus a matching
+    GROUP_PREFIXES entry lands here too instead of grouping silently; the
+    first names GROUP_TOOLS because that is the literal a "cleanup" edits.
+
+    Pinned in tests/test_conventions.py."""
+    from harness.core.tool_groups import GROUP_TOOLS, group_of
+    from harness.tools.calculator import CalculatorTool
+
+    assert "calculator" not in GROUP_TOOLS, gotcha(
+        "calc-grouping",
+        '"calculator" was added to GROUP_TOOLS — every sum now costs two '
+        "extra model round trips (load_tools + call_tool), defeating the "
+        "tool's purpose. Only the >200-token prompt-budget tripwire justifies "
+        "this (scripts/prompt_budget.py --per-tool, measured 188 on "
+        "2026-11-18); amend this pin in the same change with the number"
+    )
+    assert group_of(CalculatorTool()) is None, gotcha(
+        "calc-grouping",
+        "group_of(calculator) is no longer None — something (GROUP_TOOLS or a "
+        "deferrable flag + GROUP_PREFIXES match) deferred the calculator out "
+        "of the always-sent prefix; the tripwire is the only agreed trigger "
+        "for that (see the GROUP_TOOLS assert above)"
+    )
+
+
+def _run_turn_calls() -> list[tuple[str, int, bool]]:
+    """Every `<x>.run_turn(...)` / `run_turn(...)` call in src/ and scripts/
+    as (path, line, passes effort= by name)."""
+    import ast
+
+    found = []
+    for scan_dir in (_repo_root / "src", _repo_root / "scripts"):
+        for py in sorted(scan_dir.rglob("*.py")):
+            tree = ast.parse(py.read_text(), filename=str(py))
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                f = node.func
+                name = f.attr if isinstance(f, ast.Attribute) else getattr(f, "id", None)
+                if name != "run_turn":
+                    continue
+                # `effort=None` literally names nothing: a local call with it raises.
+                named = any(
+                    kw.arg == "effort"
+                    and not (isinstance(kw.value, ast.Constant) and kw.value.value is None)
+                    for kw in node.keywords
+                )
+                found.append((str(py.relative_to(_repo_root)), node.lineno, named))
+    return found
+
+
+def test_every_run_turn_names_its_effort():
+    """effort.json has no catch-all level: every turn runs at its AREA's level
+    (chat / cron / watch; compaction is the provider's own), and a local call
+    with no effort raises mid-turn. So every run_turn( call in src/ and
+    scripts/ passes `effort=` BY NAME — a forgotten one would only fail at
+    runtime, on the path nobody tested. The browser_delegate child passes its
+    parent turn's level (effort=self.parent_effort()), so it needs no
+    exemption. A `**kwargs` splat does not count: name the level.
+
+    Pinned in tests/test_conventions.py."""
+    calls = _run_turn_calls()
+    # Guard against a vacuous pass (a scan that finds nothing is always green):
+    # the known turn starters must all be seen.
+    seen = {path for path, _, _ in calls}
+    for expected in (
+        "src/harness/core/orchestrator.py",
+        "src/harness/gateway/routes/chat_run.py",
+        "src/harness/interfaces/cli.py",
+        "src/harness/main.py",
+        "src/harness/tools/browser_delegate.py",
+        "scripts/smoke_test.py",
+    ):
+        assert expected in seen, f"the run_turn scan no longer sees {expected}"
+    missing = [f"{path}:{line}" for path, line, named in calls if not named]
+    assert not missing, gotcha(
+        "effort-areas",
+        "run_turn( without effort= — the local lane has no default level, so "
+        "this turn would raise mid-run. Pass the turn's area level "
+        "(effort.json → areas, e.g. area_efforts()[\"cron\"]):\n"
+        + "\n".join(missing),
     )

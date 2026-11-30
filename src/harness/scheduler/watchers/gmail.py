@@ -2,8 +2,9 @@
 
 Polls users.history.list every ~2 minutes from the stored historyId cursor
 (no webhooks — nothing inbound: the host is tailnet-only). New INBOX messages
-are triaged by the on-device Apple Foundation Model (urgent / actionable /
-newsletter / ignore);
+are triaged by the utility backend — the local llama server's utility lane,
+or the on-device Apple Foundation Model (HARNESS_UTILITY) — (urgent /
+actionable / newsletter / ignore);
 only urgent and actionable publish a WatchHit, so newsletters never cause a
 run and triage never sends mail off the machine. Google client calls are sync —
 everything goes through asyncio.to_thread.

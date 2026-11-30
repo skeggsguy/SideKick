@@ -20,6 +20,9 @@
 /* Approval origin + why-it-parked lines on pending/history cards. */
 .card .meta .src { color: var(--text); margin-top: 6px; }
 .card .meta .why { font-size: 12px; margin-top: 2px; }
+/* Gate-titled approvals ("Browser task moved to another site") keep the tool
+   name beside the title, small and unbolded — card title and modal head alike. */
+.tool-sub { color: var(--dim); font-size: 12px; font-weight: 400; }
 /* Generic approval-args rendering (fallback for un-templated tools). */
 .arg-pre {
   background: var(--code-bg); border: 1px solid var(--border); border-radius: 6px;
@@ -63,7 +66,11 @@ pre.trace {
   border-bottom: 1px solid var(--border);
 }
 .tool-row:last-child { border-bottom: 0; }
-.tool-row .tool-meta { flex: 1; min-width: 0; }
+/* BK-016 (2026-11-02): the basis is the meta track's BUDGET. `flex: 1` (basis 0%)
+   made meta pure leftover: the longest state label's max-content (310px) ate the
+   phone row down to 14px and schedule_add wrapped one word per line. See the
+   phone wrap block below — together the two halves give each track a line. */
+.tool-row .tool-meta { flex: 1 1 240px; min-width: 0; }
 .tool-row .tn { font-weight: 600; }
 .tool-row .td { color: var(--dim); font-size: 12px; }
 .tool-row .net { color: var(--warn); font-size: 11px; }
@@ -72,6 +79,19 @@ pre.trace {
 .tool-row .locked.auto { color: var(--ok); }
 /* Tier note used standalone (read-only fold), not just inside .tier-head. */
 .tier-group details > .tier-note { color: var(--dim); font-size: 12px; margin: 6px 0 4px; }
+/* BK-016 phone half of the fix: wrap the row so the 240px meta basis + 8px gap +
+   the label's max-content can't share a line at phone width (332px content box) —
+   the description owns line 1 at full card width, the state label/button gets its
+   own line. Outside the gate the basis is inert only once the row has room for
+   basis + label + gap (content ≥ 558px for the longest label, viewport ≥ 616px;
+   measured identical pre/post at 1280 and 744, both engines). In the 601–615px
+   band the basis shares flex-shrink with the label, so the longest label can take
+   a second line — no device width lives there (iPhone landscape 667, iPad 744).
+   Gate mirrors BK-015's — iPad's narrowest is 744px; do NOT widen it, BK-043 owns
+   the tablet widths. */
+@media (max-width: 600px) {
+  .tool-row { flex-wrap: wrap; }
+}
 
 /* ---- connections ---- */
 .explainer {

@@ -23,7 +23,7 @@ no network, no DB.
 model, COMPACTION_MAX_TOKENS, lane, effort, and the Step-4 answer reserve —
 answer_headroom=SUMMARY_BAND_MAX), call the product's `summarize_middle`
 ONCE, scored identically. Default effort mirrors the product (low); --effort
-overrides for diagnostics only (e.g. re-running the off-effort baseline).
+overrides for diagnostics only.
 The server is SHARED with live chat (-np 1): check the slot is idle; one run
 per verdict.
 
@@ -58,7 +58,7 @@ machine verdict is therefore FAIL(max_tokens) or HUMAN; it never prints PASS.
 The offline parrot row has no stop_reason: proxy-only, a baseline, not a
 gate sample.
 
-The Step-4 gate is ABSOLUTE, not a delta (the off-effort failure shape is
+The Step-4 gate is ABSOLUTE, not a delta (the low-effort failure shape is
 nondeterministic): markers == 0, sections >= 4, runs <= 200c AND <= 150w
 (no "fix" that cures confabulation by copying), groundedness >= 80, in-band,
 ends clean per the ruling above. GROUNDEDNESS FLOOR = 80 (the Step-4 human
@@ -79,7 +79,7 @@ summarizer read 76.8% tool-result prose; after: 41,007 chars, nothing dropped,
 48.4% tool result.
 
 Run with: uv run python scripts/compaction_summary_eval.py [--live]
-          [--effort off|low|medium|xhigh] [--fixture PATH]
+          [--effort low|medium|high|max] [--fixture PATH]
 """
 
 from __future__ import annotations
@@ -592,7 +592,7 @@ async def run_live(fixture: Fixture, target_tokens: int, effort: str):
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--live", action="store_true", help="generate one reply on the local llama")
-    parser.add_argument("--effort", default="low", choices=["off", "low", "medium", "xhigh"],
+    parser.add_argument("--effort", default="low", choices=["low", "medium", "high", "max"],
                         help="default mirrors the product's compaction effort; "
                              "override only for diagnostics")
     parser.add_argument("--fixture", default=str(FIXTURE_PATH))

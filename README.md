@@ -12,8 +12,7 @@ It remembers what it learns about you, so it gets more useful the more you use i
 
 It’s designed to run efficiently even with local models. Context efficiency and progressive disclosure of tools are baked in.
 
-For local I recommend a model that's good at long agentic workflows, like Qwen3.8-Flash-Next on
-[Flash-Next SSD](https://github.com/skeggsguy/Flash-next-ssd).
+**Currently running on Inkling 2 Mini** — served locally on an Anthropic-compatible llama.cpp server (main agent + utility lane). For local I recommend a model that's good at long agentic workflows.
 
 If local's not your thing, it's easy to hook up a cloud model: I recommend Claude Sonnet.
 
@@ -35,7 +34,7 @@ built in.
 
 ### A memory that grows as you use it
 
-After each conversation, an on-device model picks out what's worth keeping: preferences, people,
+After each conversation, a helper model on your Mac picks out what's worth keeping: preferences, people,
 facts about your life, and what worked last time on a hard task. Each new chat starts with what's
 relevant, and the agent can search the rest (`recall`). Vector search runs locally through Ollama;
 without it, recall falls back to keyword search. A clean-up job proposes what to merge or forget, and
@@ -128,10 +127,23 @@ there, Sidekick says so.
 
 | Job | What I use | What else works | Recommendation |
 |---|---|---|---|
-| **The main agent** (chat, background runs) and compaction | Qwen3.8-Flash-Next, local, on [Flash-Next SSD](https://github.com/skeggsguy/Flash-next-ssd) | Any server that speaks Anthropic's `/v1/messages`, named by `HARNESS_LOCAL_URL` | Flash-Next SSD on a 64 GB Mac: it runs a 111 GB model at about 29 tokens/s |
-| **The helpers:** email triage, chat titles, approval prediction, memory extraction | Apple's on-device Foundation Model (macOS 26+) | Turn it off with `HARNESS_APPLE_FM=off` | Leave it on: free, private and fast |
+| **The main agent** (chat, background runs) and compaction | Inkling 2 Mini (the default local model; `HARNESS_LOCAL_MODEL` selects it), local, on [Flash-Next SSD](https://github.com/skeggsguy/Flash-next-ssd) | Any server that speaks Anthropic's `/v1/messages`, named by `HARNESS_LOCAL_URL` | A 64 GB Mac mini: Inkling 2 Mini (UD Q8_K_XL) at `-np 4` (3 chat slots + the utility lane) answers chat + tool work; the earlier Qwen3.8-Flash-Next fork is one of the models in `src/harness/providers/effort.json` |
+| **The helpers:** email triage, chat titles, approval prediction, memory extraction | The same local model, on the server's utility lane: its own slot, so helpers never queue behind a chat | Apple's on-device Foundation Model (macOS 26+), with `HARNESS_UTILITY=apple` | The utility lane: enough context for long turns, and every call stays on your Mac |
 | **Memory search** | Ollama with `nomic-embed-text` | Nothing: recall falls back to keywords | Ollama, if you have it |
 | **The hard turns** | Claude Sonnet 5, picked per message | None | **Recommended:** add `ANTHROPIC_API_KEY` and a "Sonnet" choice appears in the chat's model picker |
+
+### How the helper switch works
+
+`HARNESS_UTILITY` picks where the helpers run: `server` (the default) or `apple`. It's one switch with
+no fallback. If the chosen model is down, the helpers are down: email triage flags every new email as
+worth a look, chats stay "New chat", approval predictions (for the weekly calibration report) are
+skipped, and memory extraction logs an error. Restart the daemon to apply a change.
+
+On the utility lane the helpers think briefly first (low effort, set in
+`src/harness/providers/effort.json`): a call takes about 4 to 7 seconds, and memory extraction on a long
+turn 15 to 40. Extraction sends up to 40,000 characters of each side of the conversation, which is sized for the
+server. Apple's model has a much smaller window, so on `apple` a long turn overflows it and that
+turn's memories aren't saved. Triage, titles and prediction still work.
 
 ### What it costs
 
@@ -218,7 +230,7 @@ these are the ones you're most likely to set.
 | `ANTHROPIC_API_KEY` | none | Turns on the opt-in Sonnet choice in chat. Nothing else uses it |
 | `BRAVE_SEARCH_API_KEY` | none | Web search |
 | `GOOGLE_MAPS_API_KEY` | none | Maps and routes |
-| `HARNESS_APPLE_FM` | on | `off` turns off the on-device helper model |
+| `HARNESS_UTILITY` | `server` | Where the helpers run: `server` (the local model's utility lane) or `apple` (on-device) |
 | `HARNESS_TOOL_GROUPS` | on | Tools on demand ([Built for a local model](#built-for-a-local-model)) |
 | `HARNESS_TZ` | the phone's time zone | Overrides the time zone for scheduled runs |
 | `HARNESS_PUBLIC_URL` | none | Your tailnet address, for the in-app "Connect Google" flow |
@@ -271,7 +283,7 @@ the most useful thing here.
 - The Qwen team for Qwen3.8-Flash-Next, and [Flash-Next SSD](https://github.com/skeggsguy/Flash-next-ssd),
   the llama.cpp fork that runs it on a 64 GB Mac, with everyone credited there.
 - Apple's [Foundation Models](https://developer.apple.com/documentation/foundationmodels) for the
-  on-device helpers.
+  on-device helper option.
 - [Claude](https://www.anthropic.com/claude) for the opt-in cloud turns, and Claude Code for building
   nearly all of it.
 - [sqlite-vec](https://github.com/asg017/sqlite-vec), the [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk),

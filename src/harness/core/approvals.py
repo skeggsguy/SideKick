@@ -12,7 +12,7 @@ from __future__ import annotations
 import asyncio
 from typing import Awaitable, Callable, Optional
 
-from .policy import ActionClass
+from .policy import ActionClass, Approver
 from ..store.approvals import ApprovalStore
 
 # A cron run waits this long for a human before giving up.
@@ -51,14 +51,17 @@ class ApprovalWaiter:
         args: dict,
         classification: ActionClass = ActionClass.MUTATING_LOCAL,
         gate_kind: str | None = None,
+        gate_detail: dict | None = None,
     ) -> bool:
         """Create a pending approval and wait for the decision.
         Returns the decision; timeout expires the approval and denies.
         Outward sends get a longer window than local mutations. gate_kind
         (policy GATE_* constant) records which egress gate parked a
-        READ_ONLY call, so the approval surfaces can explain it."""
+        READ_ONLY call, so the approval surfaces can explain it; gate_detail
+        carries its specifics (hosts, counts) so they can name them."""
         approval_id = await self.store.create(
-            run_id, tool, args, classification.value, gate_kind=gate_kind
+            run_id, tool, args, classification.value,
+            gate_kind=gate_kind, gate_detail=gate_detail,
         )
         future: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
         self._futures[approval_id] = future
@@ -110,3 +113,26 @@ class ApprovalWaiter:
                 future.set_result(approved)
                 woken = True
         return ok, woken
+
+
+def deferred_approver(
+    waiter: ApprovalWaiter, run_id_fn: Callable[[], str | None]
+) -> Approver:
+    """Approver for supervised runs: park the call on a pending approvals row
+    until a human decides (or it times out ⇒ denied). run_id_fn is called at
+    request time because the run id doesn't exist when the approver is built."""
+
+    async def approve(
+        tool: str,
+        args: dict,
+        classification: ActionClass,
+        gate_kind: str | None = None,
+        gate_detail: dict | None = None,
+    ) -> str:
+        approved = await waiter.request(
+            run_id_fn(), tool, args, classification,
+            gate_kind=gate_kind, gate_detail=gate_detail,
+        )
+        return "yes" if approved else "no"
+
+    return approve

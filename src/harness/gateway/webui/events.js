@@ -8,9 +8,10 @@
    run events through the named transitions, supplies runstate its deps
    (replay.js's arithmetic + the /live fetch) and its fx (the renderer map
    below), applies the returned effects, and keeps what is NOT run-lifecycle:
-   the toast, the working indicator, EventSource plumbing, the detach-watchdog
-   TIMER (tries + the /detach retry ride the timer owner, §10.4), and the tlog
-   names the probes assert verbatim (D8).
+   the toast, the working indicator, EventSource plumbing, the bags the
+   lifecycle TIMERS in watch.js run on (the detach watchdog's tries + /detach
+   retry ride the timer owner, §10.4), and the tlog names the probes assert
+   verbatim (D8).
 
    The stream is held ONLY while the tab is visible: the daemon reads
    broadcaster.subscriber_count > 0 as "someone is looking at the app" and
@@ -30,20 +31,22 @@ import {
   paintGapFill, raiseWatermark, storedWatermark,
 } from "./replay.js";
 import {
-  applyEffects, bgRunStart, catchingUp, observeJoin, observeLeave, pendingFor, paintRerouted,
-  reopenResume, runDoneOther, runDoneWatched, runError, runStopped, titleSeen, turnComplete,
+  applyEffects, bgRunStart, catchingUp, paintRerouted,
+  runDoneOther, runDoneWatched, runError, runStopped, titleSeen, turnComplete,
 } from "./runstate.js";
+import { composerMode, pendingFor } from "./runclaims.js"; // the derived predicates (multi-chat-stop split)
+import { observeJoin, screenEnter } from "./observe.js"; // BK-057: the entry half, split at runstate's cap
 // The verdict half (T17/T20/T21 → T27) — split from runstate.js (BK-034).
-import { rowJoin, runDoneHeal, visibleResume, watchdogTick } from "./resync.js";
-import { watchObserved } from "./watch.js"; // BK-034: the observe watch's timer
+import { rowJoin, runDoneHeal, visibleResume } from "./resync.js";
+import { watchDetached, watchObserved } from "./watch.js"; // the lifecycle timers (BK-034; the watchdog since multi-chat-stop)
 import {
   applyEvent as statusEvent, phase as statusPhase, setLane as statusLane,
-  start as statusStart, stop as statusStop, warn as statusWarn, join as statusJoin,
+  start as statusStart, stop as statusStop, warn as statusWarn, join as statusJoin, stopRefused,
 } from "./status.js";
 import { pollApprovalsSoon } from "./approvals.js";
 import { loadSessions, rememberLastChat, showNewChatOption, updateRenameBtn } from "./sessions.js";
 import { setSendMode } from "./sendmode.js";
-import { chatWorkPending, stopChatWork, workOff, workOn } from "./working.js";
+import { workOff, workOn } from "./working.js";
 
 function chatTabActive() {
   const b = $('[data-tab="chat"]');
@@ -66,7 +69,8 @@ const tlog = (name, state, withStack) => {
 
 function openLiveSession(id) {
   ui.sessionId = id;
-  applyEffects(observeLeave(id), RUN_FX); // BK-034 T30: no renderSession on this path
+  statusStop(); // as sessions.js's entries: T03 no longer stops a row another run claims
+  applyEffects(screenEnter(id), RUN_FX); // T35/T30 + the composer for this screen (no join runs here)
   rememberLastChat(id); // what is on screen IS the last chat — toast taps and
   // auto-opened runs included, or a relaunch reopens the PREVIOUS chat.
   $('[data-tab="chat"]').click();
@@ -142,21 +146,24 @@ const RUN_FX = {
     if (o) o.textContent = title;
   },
   pickerOpenNew: showNewChatOption,
-  netStop: (id) => api(`/api/chat/${id}/stop`, { method: "POST" }).catch(() => {}),
+  netStop: (id) => api(`/api/chat/${id}/stop`, { method: "POST" }).catch(stopRefused),
   netDetach: (id) => api(`/api/chat/${id}/detach`, { method: "POST" }).catch(() => {}),
-  armWatchdog: () => armDetachWatchdog(),
+  armWatchdog: (id) => armDetachWatchdog(id),
   observeWatch: () => armObserveWatch(),
   pollApprovalsSoon,
 };
 
-// BK-034: renderSession's screen-swap hook (T35 + T30 at entry; after the live
-// join, BK-041's T34 row + T31) — on this fx map; transcript.js imports no router.
+// BK-034: renderSession's screen-swap hook (screenEnter at entry: T35 + T30 +
+// the new screen's composer; after the live join, BK-041's T34 row + T31) — on
+// this fx map; transcript.js imports no router.
 wireScreen({
-  leave: (id) => applyEffects([...reopenResume(id) || [], ...observeLeave(id) || []], RUN_FX),
+  leave: (id) => applyEffects(screenEnter(id), RUN_FX),
   join: (id, live, bg) => applyEffects([...rowJoin(id, live, bg) || [], ...observeJoin(id, live) || []], RUN_FX),
 });
-// The observe watch (watch.js owns the timer; this transport owns the bags).
+// The observe watch + the per-session detach watchdog (watch.js owns the
+// timers; this transport owns the bags).
 export function armObserveWatch() { watchObserved(RUN_DEPS, RUN_FX); }
+export function armDetachWatchdog(id) { watchDetached(id, RUN_DEPS, RUN_FX); }
 
 function handleRunEvent(ev) {
   if (ev.type === "run_start") {
@@ -168,10 +175,11 @@ function handleRunEvent(ev) {
     loadSessions();
     if (ev.session_id) {
       // Auto-open only when the user isn't engaged: they explicitly hit "Fire
-      // now" (expecting), or they're idle on the empty new-chat screen.
-      // chatWorkPending covers the window between chat submit and the stream's
-      // `session` event assigning the session id.
-      if (ui.expecting || (chatTabActive() && !ui.sessionId && !chatWorkPending())) {
+      // now" (expecting), or they're idle on the empty new-chat screen. The
+      // composer reading Stop there covers the window between a new chat's
+      // submit and its `session` frame naming the session (multi-chat-stop:
+      // a chat streaming in ANOTHER chat no longer counts as engaged here).
+      if (ui.expecting || (chatTabActive() && !ui.sessionId && composerMode() === "send")) {
         ui.expecting = false;
         openLiveSession(ev.session_id);
       } else {
@@ -203,6 +211,13 @@ function handleRunEvent(ev) {
     applyEffects(runDoneWatched(ev) || runDoneOther(ev), RUN_FX);
     return;
   }
+  // A new chat's title lands AFTER its `done` (naming starts once the answer
+  // is in), so the user may already be on another chat: relabel its picker
+  // option anyway — picker-only (textContent), never the transcript.
+  if (ev.type === "title" && ev.session_id !== ui.sessionId) {
+    applyEffects(titleSeen(ev, ev.session_id), RUN_FX);
+    return;
+  }
   if (ev.session_id !== ui.sessionId) return;
   // Step-6 dedupe (replay.js): skip what this DOM already painted — kills the
   // word-doubling class whatever its cause (duplicate subscription, replay
@@ -223,20 +238,19 @@ function handleRunEvent(ev) {
   if (BOOKKEEPING[ev.type]) markPainted(ui.sessionId, ev);
   if (ev.type === "title") { applyEffects(titleSeen(ev, ev.session_id), RUN_FX); return; }
   if (ev.type === "stopped") { applyEffects(runStopped(ev), RUN_FX); return; }
-  if (ev.type === "turn_complete") {
-    stopChatWork(); // the working indicator: a non-chat duty, stays in the router
-    applyEffects(turnComplete(ev), RUN_FX);
-    return;
-  }
+  // turn_complete: the working indicator is the chat stream's own (its ctx,
+  // working.js) — it stopped at the stream's end; a page-wide stop here would
+  // idle ANOTHER live stream's count (multi-chat-stop).
+  if (ev.type === "turn_complete") { applyEffects(turnComplete(ev), RUN_FX); return; }
   if (ev.type === "error") { applyEffects(runError(ev), RUN_FX); return; }
   // T06 tail (statusEvent/paint, approvals poll on tool_call): the transition
   // claims the event for the dedupe (markPainted) as it paints.
   applyEffects(paintRerouted(ev, RUN_DEPS), RUN_FX);
 }
 
-// `chatWorkPending` (working.js) covers the window between chat submit and
-// the stream's `session` event assigning the session id — run_start during
-// that gap must not auto-open, the chat itself is about to own the screen.
+// The auto-open gate's composerMode() (runclaims.js) covers the window between
+// chat submit and the stream's `session` event assigning the session id —
+// run_start during that gap must not auto-open, the chat is about to own the screen.
 
 // Test-only hook: the headless-Playwright recipe injects synthetic run events
 // via page.evaluate(window.__sk.handleRunEvent, …) — module scope hides the
@@ -279,57 +293,6 @@ export function armRecoverDebug() {
   pre.style.overflowY = "auto";
   if (!pre.isConnected) $("#chat-log").appendChild(pre); // re-attach after a wipe
   return pre;
-}
-
-// Zombie-stream watchdog. The /detach POST that arms recovery can itself be
-// lost in the same network failure that killed the chat stream — and if the
-// server never noticed the disconnect, the run finishes as a zombie: no
-// reroute, no run_done, nothing arrives. This timer owns only that retry (and
-// the version-skew stop); the VERDICT every tick is runstate's watchdogTick
-// (T21) — the SAME entry point (T27 resyncVerdict) the resume and the
-// run_done heal run through, so no second decision tree can drift (§10.4:
-// tries and the retry POST stay with the timer, never inside a transition).
-// Self-clears once events flow again (resync.seen) or the heal completes.
-let detachTimer = null;
-export function armDetachWatchdog() {
-  clearInterval(detachTimer);
-  let tries = 0;
-  detachTimer = setInterval(async () => {
-    const sid = ui.resync?.id;
-    try {
-      const res = await watchdogTick(RUN_DEPS); // null: premise retired (seen)
-      if (!res) {
-        clearInterval(detachTimer);
-        detachTimer = null;
-        return;
-      }
-      applyEffects(res.effects, RUN_FX);
-      const verdict = res.verdict;
-      if (verdict === "terminal") {
-        clearInterval(detachTimer);
-        detachTimer = null; // the verdict ran the heal; nothing left to chase
-        return;
-      }
-      if (tries < 6 && (verdict === "live" || verdict === "missing")) {
-        // Keep retrying the POST that arms the reroute — the ring is the
-        // resync's source even when the reroute never armed (this whole
-        // watchdog's premise). On "missing" (an agentd predating /live) the
-        // reroute it predates nothing: that run_done stays the healer, so
-        // once the retries are spent STOP — a permanent probe against a
-        // server that will never answer is the worst skew behaviour, and a
-        // store render would be the lossy path (no live join either there).
-        tries += 1;
-        await api(`/api/chat/${sid}/detach`, { method: "POST" });
-      } else if (verdict === "missing") {
-        clearInterval(detachTimer);
-        detachTimer = null;
-      }
-      // "offline": the next tick retries. "stale": recovery moved on under
-      // us; the guard inside the next tick ends the timer.
-    } catch {
-      // Still unreachable — the next tick retries.
-    }
-  }, 10000);
 }
 
 // Duplicate-subscription diagnostic (2026-10-13 word doubling): every stream
@@ -376,9 +339,8 @@ function connectEvents() {
     $("#conn-dot").hidden = true;
     // A reconnect is often the moment the network came back — the /detach
     // that failed during the outage gets one more chance here.
-    const pend = ui.resync;
-    if (pend && !pend.seen)
-      api(`/api/chat/${pend.id}/detach`, { method: "POST" }).catch(() => {});
+    for (const pend of Object.values(ui.resync))
+      if (!pend.seen) api(`/api/chat/${pend.id}/detach`, { method: "POST" }).catch(() => {});
   };
   es.onerror = () => {
     if (!current()) return;

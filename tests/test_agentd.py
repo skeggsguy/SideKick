@@ -359,7 +359,7 @@ def test_second_signal_forces():
 
 @pytest.mark.asyncio
 async def test_cancel_inflight_lets_drain_return():
-    orch = Orchestrator(EventBus(), None, None, None)
+    orch = Orchestrator(EventBus(), None, None, None, efforts={"chat": "high", "cron": "max", "watch": "medium"})
     orch._spawn(asyncio.sleep(3600), "stuck run")
     orch.cancel_inflight()
     await asyncio.wait_for(orch.drain(), timeout=1)
@@ -391,9 +391,80 @@ def test_agentd_shares_background_sessions_with_the_gateway():
     )
 
 
+def test_agentd_shares_background_runs_with_the_gateway():
+    """BK-057: Stop for a background run reads the orchestrator's OWN
+    stop-handle dict, shared by reference (the background_sessions precedent
+    above). Dropping the kwarg is SILENT — gw.background_runs falls back to
+    its own empty dict, so every bg Stop 404s forever and no unit test builds
+    this wiring: agentd is the only place that does."""
+    code = "\n".join(
+        line for line in _AGENTD_SRC.splitlines() if not line.lstrip().startswith("#")
+    )
+    assert "background_runs=orchestrator.background_runs" in code, (
+        "POST /api/chat/{sid}/stop reaches a live background run only through "
+        "gw.background_runs — pass the Orchestrator's own dict BY REFERENCE "
+        "(BK-057)"
+    )
+
+
+def test_agentd_passes_the_chat_cap_from_the_environment():
+    """HARNESS_MAX_CHATS reaches the Gateway only here. Dropping the kwarg is
+    SILENT — gw.max_chats falls back to its default 3 and the env var is
+    ignored forever; no unit test builds this wiring."""
+    code = "\n".join(
+        line for line in _AGENTD_SRC.splitlines() if not line.lstrip().startswith("#")
+    )
+    assert "max_chats=max_chats_from_env()" in code, (
+        "pass max_chats=max_chats_from_env() to Gateway(...) in agentd — "
+        "the HARNESS_MAX_CHATS chat concurrency cap"
+    )
+
+
+
+def test_agentd_gives_the_gateway_the_chat_area():
+    """A web chat that omits `effort` runs at gw.chat_effort, and /api/health
+    hands it to the picker. It must be the SAME area map the orchestrator
+    gets (effort.json → areas.chat), not a literal: a hard-coded level would
+    quietly ignore the config. Gateway requires the field, so dropping it
+    fails at startup; this pins where the value comes from."""
+    code = "\n".join(
+        line for line in _AGENTD_SRC.splitlines() if not line.lstrip().startswith("#")
+    )
+    assert "efforts = area_efforts()" in code
+    assert "efforts=efforts," in code, "the Orchestrator gets the same area map"
+    assert 'chat_effort=efforts["chat"]' in code, (
+        "pass chat_effort=efforts[\"chat\"] to Gateway(...) in agentd — the "
+        "web chat's level when /api/chat omits effort"
+    )
+
 def test_agentd_sweeps_orphans_before_anything_can_start_a_run():
     """BK-014: the sweep may only run while no run can be live — before the
     orchestrator, scheduler and server exist."""
     sweep = _AGENTD_SRC.index("run_store.sweep_orphans()")
     for later in ("Orchestrator(", "Scheduler(", "build_server(app"):
         assert sweep < _AGENTD_SRC.index(later), later
+
+
+def test_agentd_shares_one_slot_claims_between_chats_and_bg_runs():
+    """A second SlotClaims would let a chat and a bg run claim the same slot
+    (the multi-chat mislabel). Exactly one is built; both sites use it."""
+    assert _AGENTD_SRC.count("SlotClaims()") == 1
+    assert "_slot_watcher(os.environ.get(\"HARNESS_LOCAL_URL\"), slot_claims)" in _AGENTD_SRC
+    assert "slot_claims=slot_claims" in _AGENTD_SRC
+
+
+def test_agentd_builds_every_utility_through_the_one_factory():
+    """Decision 2026-11-24: HARNESS_UTILITY is read in ONE place
+    (composition.utility_provider). agentd's three utility sites — the gmail
+    watcher's classifier, the approval predictor, the session namer — must go
+    through it with the model resolved ONCE at startup; a hand-built backend
+    here would silently ignore the switch."""
+    code = "\n".join(
+        line for line in _AGENTD_SRC.splitlines() if not line.lstrip().startswith("#")
+    )
+    assert "AppleFMProvider" not in code and "ServerUtility" not in code
+    assert "Classifier(utility_provider(model))" in code
+    assert "SessionNamer(utility_provider(model)" in code
+    assert code.count("utility_provider(model)") == 3
+    assert code.count("local_model()") == 1
+    assert "build_watchers(db, bus, model)" in code

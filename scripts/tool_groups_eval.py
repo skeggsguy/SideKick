@@ -212,7 +212,7 @@ def _report_prefix(agent: Agent) -> None:
 
 async def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    parser.add_argument("--effort", default="low", choices=["off", "low", "medium", "xhigh"])
+    parser.add_argument("--effort", default="low", choices=["low", "medium", "high", "max"])
     args = parser.parse_args()
 
     load_dotenv()

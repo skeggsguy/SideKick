@@ -316,7 +316,7 @@ async def test_call_tool_policy_sees_inner_name_and_class(db):
         policy = SpyPolicy()
         asked: list[tuple] = []
 
-        async def approver(tool, args, classification, gate_kind=None):
+        async def approver(tool, args, classification, gate_kind=None, gate_detail=None):
             asked.append((tool, args, classification))
             return "no"
 
@@ -383,7 +383,7 @@ async def test_call_tool_runs_read_only_tool_and_always_ask_still_asks(db):
     policy = SpyPolicy(allowlist=allowlist, autonomy=Autonomy.INTERACTIVE)
     asked: list[str] = []
 
-    async def approver(tool, args, classification, gate_kind=None):
+    async def approver(tool, args, classification, gate_kind=None, gate_detail=None):
         asked.append(tool)
         return "yes"
 
@@ -591,8 +591,7 @@ def groups_env(monkeypatch):
     # Never inherit the real .env (learnings 2026-09-28). The local server
     # is now REQUIRED (no cloud fallback), so the URL is always pinned.
     for name in (
-        "HARNESS_LOCAL_URL", "HARNESS_TOOL_GROUPS", "HARNESS_EFFORT",
-        "ANTHROPIC_API_KEY",
+        "HARNESS_LOCAL_URL", "HARNESS_TOOL_GROUPS", "ANTHROPIC_API_KEY",
     ):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("HARNESS_LOCAL_URL", "http://127.0.0.1:8080")
@@ -651,7 +650,14 @@ async def test_real_catalog_split_keeps_everyday_tools_always_on(groups_env, db)
         "every GROUP_TOOLS entry must name a REGISTERED tool — a rename silently un-groups it",
     )
     assert not sent & set(tool_groups.GROUP_TOOLS)
-    always_on = {"current_time", "convert_time", "recall", "web_fetch", "weather"}
+    always_on = {
+        "current_time", "convert_time", "recall", "web_fetch", "weather",
+        # calculator joins the everyday class on purpose: grouped, a sum
+        # costs two extra round trips (tools/calculator.py docstring).
+        "calculator",
+    }
+    # The exact-set assert below is the registration net: EVERY new always-on
+    # tool must be added to `always_on` (docs/adding-a-tool.md omits this).
     # web_search registers only with a Brave key; when it does, it's sent.
     if "web_search" in catalog:
         always_on.add("web_search")

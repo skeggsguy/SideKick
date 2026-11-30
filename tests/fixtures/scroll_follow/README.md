@@ -109,20 +109,22 @@ app scrolls an unpinned view there), so a fix that only gates scroll calls
 would leave it in place.
 
 **The completion boundary also shrinks the VIEWPORT — `#chat-status`, both
-engines.** `app.js`'s `turn_complete` handler calls `statusStop()`
+engines (measured pre-BK-055; the drop is now gone at the source — see the
+BK-055 section below).**
+`app.js`'s `turn_complete` handler calls `statusStop()`
 (`app.js:259-263`), which hides `#chat-status` — the IN-FLOW row between the
 pill and the composer (`index.html`; `chat.css` reserves its space). Its 28 px
-leaves the layout, so `#chat-log`'s clientHeight grows (chromium 464→492,
-WebKit 481→509) and **maxTop drops 28 px while `scrollHeight` is unchanged**
-(933 px both sides). A view parked UNPINNED 4 px above the bottom is clamped
+used to leave the layout, so `#chat-log`'s clientHeight grew (chromium 464→492,
+WebKit 481→509) and **maxTop dropped 28 px while `scrollHeight` was unchanged**
+(933 px both sides). A view parked UNPINNED 4 px above the bottom was clamped
 down **24 px** with ZERO setter writes, `pinned` false, pill visible, on both
-engines (the sample lands 4–10 ms after the tagged frame):
-`status-clamp-parked-unpinned`, `-signature`, `-snapped-to-new-bottom`,
-`-done-flat`. It needs no thinking segment and no shrinkable markdown — every
-overflowing answer gets it — and it is invisible to any compensation keyed on
-`scrollHeight`. It also explains the `gapAtDone=0` rows in the `shrink-*`
-scenarios on WebKit: the hide lowers maxTop below a view that stayed parked —
-a clamp, not a carry.
+engines (the sample lands 4–10 ms after the tagged frame). It needs no thinking
+segment and no shrinkable markdown — every overflowing answer got it — and it
+is invisible to any compensation keyed on `scrollHeight`. It also explains the
+`gapAtDone=0` rows in the `shrink-*` scenarios on WebKit: the hide lowered
+maxTop below a view that stayed parked — a clamp, not a carry. BK-055 closes
+the row ANIMATED and holds a parked reader still (see the BK-055 section
+below); `status-clamp` pins that instead.
 
 **The engine split (chromium only): the carry-repin.** After the clamp the
 view sits exactly AT maxTop. Chromium's bottom-edge scroll anchoring then
@@ -215,9 +217,12 @@ what each check now proves:
   the unfollowed one moves ZERO px with ZERO writes across delta ticks AND
   the finalize flush.
 * **Read-position preservation, not "compensation on completion"**:
-  `keepRead(fn)` brackets every mutation that can SHRINK (the three segment
-  collapses, the `#chat-status` hide, prefix re-renders of a growing one —
-  a markdown prefix can lay out SHORTER); `captureRead()`/`restoreRead()`
+  `keepRead(fn)` brackets every mutation that can SHRINK in ONE frame (the
+  three segment collapses, the `#chat-status` content writes — a wrapping
+  label, the sub-line — and prefix re-renders of a growing one, a markdown
+  prefix can lay out SHORTER); the row's own open/close is NOT one of them:
+  it animates (BK-055), so it rides the clamp (`holdShrink` for a parked
+  reader) instead. `captureRead()`/`restoreRead()`
   bracket `renderSession`'s atomic swap (two-branch restore: keep `top`
   while ≤ new maxTop, else restore the pre-change gap). The shrink checks
   assert the COMPENSATED shape: one named write in the collapse frame, the
@@ -240,8 +245,10 @@ what each check now proves:
   write, `pinned` false, pill shown); a following view still jumps.
 * **`status-sub` (new)**: the status sub-row toggles are attribute-guarded
   so the subs log stays sparse. `subHide` is a zero-growth `thinking_done`
-  so the `turn_complete` ROW HIDE lands on the restored ~4 px gap — where
-  the clamp deterministically bites and `keepRead` catches it. SHOW/HIDE
+  so the `turn_complete` ROW CLOSE lands on the restored ~4 px gap — since
+  BK-055 an ANIMATED close that holds this wheel-parked reader still
+  (`holdShrink`); pre-BK-055 the clamp bit deterministically at that gap and
+  `keepRead` caught it. SHOW/HIDE
   windows around the viewport shrink are harmless pins: a SHRINK raises
   maxTop, so clamping is arithmetically impossible there. The clock shift
   (`shiftClock()`) fires on the status-LABEL flip — the signature that the
@@ -514,3 +521,84 @@ engine only — identity, not totals); `coverage_problem` exits 2 when a
 selected, non-SKIPPED engine contributes fewer rows than
 `MIN_UNIQUE_PER_ENGINE` (measured from the full run; may only RISE). Pinned
 browser-free in `tests/test_scroll_follow_probe.py`.
+
+## BK-055: the status row's space closes ANIMATED — the settle (2026-11-16)
+
+Tom's board complaint (BK-055): "once writing is done the writing status
+indicator disappears … but then we have a harsh drop in the text as screen
+drops to fill in space." Measured here FIRST, `--only=mechanisms`, both
+engines (pre-fix baseline: `scratch/bk055/baseline-mechanisms.log`):
+
+| engine | scenario | maxTop drop | scrollHeight drop | scrollTop drop | writes at the clamp |
+|---|---|---|---|---|---|
+| chromium | `status-clamp` | +28.0 px | +0.0 px | +28.0 px | 1 (`keepRead`) |
+| webkit | `status-clamp` | +28.0 px | +0.0 px | +28.0 px | 1 (`keepRead`) |
+| chromium + webkit | `status-sub` row hide | +28.0 px | — | +28.0 px | 1 (`keepRead`) |
+
+The drop is a pure VIEWPORT change: `#chat-status`'s 28 px left the layout at
+`turn_complete`, `#chat-log` grew 28 px taller, `maxTop` fell 28 px and the
+browser clamped `scrollTop` down with it — so the visible text slid 28 px down
+(`topDrop = maxDrop`), for a parked reader AND for a follower. BK-017's
+`keepRead` neither caused nor could prevent it: its gap-preserving restore
+MOVES the top by exactly the maxTop drop (that is what "compensated" measured).
+`scrollHeight` never changed, which is why no content-shrink compensation ever
+saw it.
+
+**The shapes, in the order Tom called them.** "Save the space" (shipped first,
+commit `0c64afe`): keep the row's BOX when `hidden` (`visibility`, a one-line
+28 px `min-height` slot) so the hide is a layout non-event — measured flat
+(+0.0 px, 0 writes) on both engines — and its live test said no: the saved
+strip reads as a gap. Superseded the same day by **the settle** (this shape):
+the row's space opens and closes WITH THE RUN, animated by the BK-030 grid
+accordion at its own slower feel value (`--cs-dur` 350 ms — Tom's call; 200 ms
+still reads as a drop; reduced motion snaps), so the transcript eases into the
+freed height instead of dropping into it.
+
+**The two readers, per BK-030 / BK-029.** A FOLLOWER rides the settle: the
+browser's clamp eases them down frame by frame (that easing IS the fix), the
+spring only tracks the moving bottom — `status-settle-eases` pins total = the
+row's height, ≥ 5 frames over ≥ 150 ms, max step ≤ 8 px, no
+`jumpToBottom`/`snap`. A reader the probe parked by wheel — pressed still,
+BK-029 — must not move at all: `status.stop()` calls
+`holdShrink(row.offsetHeight, csMs())` BEFORE the close, reserving the
+MEASURED height as `#chat-log` bottom slack (only when unpinned), so no clamp
+ever bites (`status-clamp-reader-held`, `status-sub-row-close-held`; the slack
+trims on scroll/re-pin, as BK-030's does). The open is the mirror: `show()`
+calls `follow()`, so a follower eases UP as the row's space comes in. The
+row's CONTENT writes (a wrapping label, the 20 s sub-line) stay synchronous
+and `keepRead`-bracketed — one frame, as before.
+
+**What the checks pin now** (each generation pinned the shape it was written
+for; none may survive a fix that changes it): `status-clamp-close-animated` +
+`status-clamp-reader-held` (were `status-clamp-compensated`, then
+`-space-reserved`), `status-sub-row-close-held` (were `-shrink-compensated`,
+then `-row-hide-flat`), and the new `status-settle-eases` for the follower —
+the shape BK-055 was filed for, which the earlier scenarios never drove (they
+park by wheel). `status-clamp-parked-unpinned`, `-done-flat`,
+`status-sub-parked-unpinned`, `-show-harmless`, `-hide-flat`, `-done-flat`,
+the `shrink-*` family and every other family stand as they were. Browser-free
+pin: `tests/test_scroll_follow_probe.py::test_chat_status_settles_by_accordion`
+— no wrapper, `display: none` on the row, or a missing `--cs-dur` (an invalid
+transition) are each a one-word edit that brings the one-frame drop straight
+back.
+
+**Measured, both engines** (mechanisms then both FULL suites green): the
+follower's settle is `+28.0 px` of top drop made of 14 moving frames across
+~272–275 ms, max step 5.0 px, zero `jumpToBottom`/`snap` writes
+(`status-settle-eases`); the wheel-parked reader does not move at all —
+`topParked 465.0 → 465`, `movedSamples=0`, `writes=0`, `scrollHeightGrew
++24 px` (`status-clamp-reader-held`), the sub-line variant `517 → 517` across
+15 clientHeight steps (`status-sub-row-close-held`). The send guard caught the
+one real bug in the shape: `runstate` applies `["statusStart", "paintUser"]`,
+so `addUserMsg`'s unconditional `jumpToBottom()` stopped the very spring that
+eases the text up at run start — the chase now begins one frame later (rAF),
+and `guard-send-jumps` pins both halves (at +250 ms the view is within the
+row's own height of the bottom, the open still easing; by done + settle the
+follower is at the bottom exactly).
+
+**Red discipline** (`--cs-dur: 0s` — the slowness deleted): `status-settle-eases`,
+`status-clamp-close-animated` and `status-sub-row-close-held` redden on BOTH
+engines, the settle measuring back to `span=0 ms, movingFrames=1,
+maxStep=28.0 px` (chromium) / `movingFrames=0` (webkit — the jump landing
+between two 8 ms samples): the one-frame drop, as filed. Post-fix suites:
+`PROBE-RESULT: PASS` for scroll_follow FULL and smoothness FULL (0 failing).

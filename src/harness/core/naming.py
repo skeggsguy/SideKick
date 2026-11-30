@@ -4,7 +4,8 @@ Mirrors MemoryExtractor's contract: a fire-after-the-turn side job that NEVER
 raises into the turn and traces its own failures. Critically it runs OUTSIDE
 the agent loop (the caller invokes it after run_turn returns) and touches only
 `sessions.title` — never the system prompt, message history, or the cached
-prefix. Local-only (Apple FM): when the local model is unavailable the title
+prefix. Local-only (the utility backend — local_lane.utility_provider): when
+the local model is unavailable the title
 stays NULL and the UI shows a friendly fallback ("New chat"), not a raw hex id.
 """
 

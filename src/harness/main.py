@@ -12,7 +12,7 @@ import sys
 
 from dotenv import load_dotenv
 
-from .composition import build_agent, open_memory
+from .composition import area_efforts, build_agent, open_memory
 from .core.session import Session
 from .interfaces.cli import CLI
 from .mcp import MCPManager
@@ -51,7 +51,9 @@ async def amain(resume: str | None) -> None:
         if session is None:
             session = await Session.create(sessions)
 
-        cli = CLI(agent, model_label=model, session=session)
+        cli = CLI(
+            agent, model_label=model, session=session, effort=area_efforts()["chat"]
+        )
         agent.policy.approver = cli.approve
         await cli.run()
     finally:
@@ -164,7 +166,9 @@ async def fire_trigger(db: Database, triggers: TriggerStore, trigger_id: str) ->
         session = await Session.create(
             sessions, channel="cli", title=trigger.label or pb.name or pb.prompt[:60]
         )
-        cli = CLI(agent, model_label=model, session=session)
+        # An inline fire is a cron turn: the cron area's level, same as agentd.
+        cron_effort = area_efforts()["cron"]
+        cli = CLI(agent, model_label=model, session=session, effort=cron_effort)
         agent.policy.approver = cli.approve
         text = await agent.run_turn(
             session,
@@ -173,6 +177,7 @@ async def fire_trigger(db: Database, triggers: TriggerStore, trigger_id: str) ->
             channel="cli",
             playbook=pb.name,
             tool_profile=job.tools,
+            effort=cron_effort,
         )
         print(text)
         await triggers.mark_fired(trigger_id)

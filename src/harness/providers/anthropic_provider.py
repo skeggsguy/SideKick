@@ -19,10 +19,12 @@ local lane keeps them everywhere: its template re-renders them, and stripping
 would break the llama.cpp prefix cache at every new turn.
 
 Local lane (``base_url`` set): the same wire format against the llama.cpp
-fork's Anthropic-compatible /v1/messages (Qwen3.8-Flash-Next). That server
-IGNORES adaptive/disabled thinking and output_config, so effort travels as
-explicit ``chat_template_kwargs`` (enable_thinking + reasoning_effort) plus an
-``enabled`` thinking budget — never left to the template default.
+server's Anthropic-compatible /v1/messages (Qwen3.8-Flash-Next, or whatever
+HARNESS_LOCAL_MODEL serves). That server IGNORES adaptive/disabled thinking
+and output_config, so effort travels as explicit ``chat_template_kwargs``
+(enable_thinking + reasoning_effort) plus an ``enabled`` thinking budget —
+never left to the template default. The UI speaks low/medium/high/max and the
+model's own template vocabulary comes from effort.json (efforts.py).
 
 Lanes (``lane="code"``): the fork's chat window treats a request WITHOUT an
 ``X-Lane: code`` header as chat — chat cuts a running code request off
@@ -45,6 +47,7 @@ import anthropic
 from ..core.types import LLMResponse, Message, ToolCall, Usage
 from ..tools.base import Tool
 from .base import LLMProvider, OnEvent, OnTextDelta, OnToolStart
+from .efforts import UI_EFFORTS, resolve_levels
 from ._anthropic_wire import (  # re-exported for tests/callers
     LOCAL_ANSWER_HEADROOM,
     _local_effort_params,
@@ -58,9 +61,10 @@ from ._anthropic_wire import (  # re-exported for tests/callers
 # intelligence sweet spot for agentic tool use.
 DEFAULT_MODEL = "claude-sonnet-5"
 
-# The local lane's model name (override via HARNESS_LOCAL_MODEL); informational
-# to the llama.cpp server, which serves whatever it loaded.
-DEFAULT_LOCAL_MODEL = "qwen3.8-flash-next"
+# The fallback model name when the server can't be read — normally unused:
+# the lane is wired to WHATEVER the server reports in /v1/models (served.py),
+# and that name is looked up in effort.json for the effort mapping.
+DEFAULT_LOCAL_MODEL = "inkling"
 
 # Models that accept the adaptive `thinking` and `output_config.effort`
 # request params. Never send them to anything else (only Sonnet 5 is
@@ -68,14 +72,18 @@ DEFAULT_LOCAL_MODEL = "qwen3.8-flash-next"
 THINKING_MODELS = frozenset({"claude-sonnet-5"})
 
 # The effort vocabulary, shared by both lanes (the web UI's picker, the
-# /api/chat body and HARNESS_EFFORT). "off" disables thinking; the others map
-# to output_config.effort (cloud) or the chat template's reasoning_effort
-# (local — whose template accepts exactly low/medium/xhigh).
-EFFORTS = ("off", "low", "medium", "xhigh")
+# /api/chat body and effort.json's areas): low | medium | high | max, always
+# thinking on. The local lane maps these to the model's template vocabulary via
+# effort.json (see efforts.py); the cloud passes them to output_config.
+EFFORTS = UI_EFFORTS
 
-# Local lane with no effort configured: the template's own default, but sent
-# explicitly (the server must never fall back to its implicit default).
-LOCAL_DEFAULT_EFFORT = "xhigh"
+# The local lane has NO default effort: a call with neither a per-call effort
+# nor a provider effort raises this. Every turn names its area (effort.json →
+# areas), so a None here is a caller that forgot to — fail loudly, never fall
+# back to a level nobody chose.
+NO_EFFORT_ERROR = (
+    "no effort for this call — every turn must name an area (effort.json → areas)"
+)
 
 # Local lane client settings: requests queue behind a long run on the -np 1
 # server, and an SDK retry would enqueue a duplicate generation.
@@ -114,7 +122,7 @@ class AnthropicProvider(LLMProvider):
     def __init__(
         self,
         api_key: str,
-        model: str = DEFAULT_MODEL,
+        model: str | None = None,
         max_tokens: int = 8192,
         thinking: str | None = None,
         effort: str | None = None,
@@ -122,6 +130,8 @@ class AnthropicProvider(LLMProvider):
         lane: str = "chat",
         answer_headroom: int | None = None,
     ) -> None:
+        # The local lane's default model is the served one — never the cloud's.
+        model = model or (DEFAULT_LOCAL_MODEL if base_url else DEFAULT_MODEL)
         if lane not in LANES:
             raise ValueError(f"unknown lane {lane!r} — expected one of {', '.join(LANES)}")
         #: Set = the local lane (llama.cpp fork's /v1/messages), not the cloud.
@@ -138,7 +148,11 @@ class AnthropicProvider(LLMProvider):
                 max_retries=0,
                 default_headers={"X-Lane": "code"} if self.lane == "code" else None,
             )
+            # Resolve the effort mapping NOW — an unmapped model must fail at
+            # startup with a clear message, not mid-chat at the template.
+            self._levels = resolve_levels(model)
         else:
+            self._levels = None
             self.client = anthropic.AsyncAnthropic(api_key=api_key)
         self.model = model
         self.max_tokens = max_tokens
@@ -166,11 +180,9 @@ class AnthropicProvider(LLMProvider):
 
     def _thinking_param(self, effort: str | None = None) -> dict[str, Any] | None:
         """The cloud request `thinking` payload, or None to omit it
-        (model-gated). effort "off" disables thinking outright."""
+        (model-gated)."""
         if not self._supports_thinking:
             return None
-        if (effort or self.effort) == "off":
-            return {"type": "disabled"}
         if self.thinking == "adaptive":
             # display defaults to "omitted" on Sonnet 5 (empty thinking text);
             # "summarized" is required for the UI to see anything.
@@ -183,8 +195,11 @@ class AnthropicProvider(LLMProvider):
         """The thinking/effort request kwargs for one call (``effort`` already
         resolved: the per-call override or the provider default)."""
         if self.is_local:
+            assert self._levels is not None
+            if effort is None:
+                raise ValueError(NO_EFFORT_ERROR)
             return _local_effort_params(
-                effort or LOCAL_DEFAULT_EFFORT,
+                self._levels[effort],
                 self.max_tokens,
                 self.answer_headroom,
             )
@@ -192,7 +207,7 @@ class AnthropicProvider(LLMProvider):
         thinking_param = self._thinking_param(effort)
         if thinking_param is not None:
             params["thinking"] = thinking_param
-        if effort is not None and effort != "off" and self._supports_thinking:
+        if effort is not None and self._supports_thinking:
             params["output_config"] = {"effort": effort}
         return params
 

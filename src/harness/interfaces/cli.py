@@ -12,6 +12,7 @@ import sys
 from prompt_toolkit import PromptSession
 from prompt_toolkit.history import InMemoryHistory
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 
 from ..core.agent import Agent
@@ -21,10 +22,14 @@ from ..store.approvals import why_gated
 
 
 class CLI:
-    def __init__(self, agent: Agent, model_label: str, session: Session) -> None:
+    def __init__(
+        self, agent: Agent, model_label: str, session: Session, *, effort: str
+    ) -> None:
         self.console = Console()
         self.model_label = model_label
         self.session = session
+        #: Every REPL turn's level (the caller passes effort.json's chat area).
+        self.effort = effort
         self.ptk: PromptSession = PromptSession(history=InMemoryHistory())
         # Wire the agent's hooks to rendering.
         agent.on_text_delta = self._render_delta
@@ -64,13 +69,12 @@ class CLI:
         args: dict,
         classification: ActionClass,
         gate_kind: str | None = None,
+        gate_detail: dict | None = None,
     ) -> str:
         arg_lines = "\n".join(f"  {k} = {v!r}" for k, v in args.items()) or "  (no args)"
-        gate_line = (
-            f"\n[yellow]egress gate: {why_gated(classification.value, 'interactive', tool, gate_kind)}[/yellow]"
-            if gate_kind
-            else ""
-        )
+        why = why_gated(classification.value, "interactive", tool, gate_kind, gate_detail)
+        # Hosts in gate_detail are page-influenced: escape rich markup.
+        gate_line = f"\n[yellow]gate: {escape(why)}[/yellow]" if gate_kind else ""
         self.console.print(
             Panel(
                 f"[bold]{tool}[/bold]  [{classification.value}]\n{arg_lines}{gate_line}",
@@ -122,7 +126,7 @@ class CLI:
 
             self.console.print()  # spacer before the response
             try:
-                await self.agent.run_turn(self.session, user_input)
+                await self.agent.run_turn(self.session, user_input, effort=self.effort)
                 self._render_run_stats()
             except Exception as e:  # noqa: BLE001 - keep the REPL alive on errors
                 self.console.print(f"[red]error:[/red] {e}")

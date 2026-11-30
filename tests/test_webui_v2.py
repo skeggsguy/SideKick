@@ -8,6 +8,7 @@ the auto-naming test reads it fine."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 
@@ -18,6 +19,7 @@ from harness.core.approvals import ApprovalWaiter
 from harness.core.events import EventBus
 from harness.core.naming import SessionNamer
 from harness.gateway.app import Gateway, create_app
+from harness.gateway.broadcast import RunBroadcaster
 from harness.gateway.preview import ApprovalPreviews
 from harness.providers.ollama_provider import OllamaProvider
 from harness.store.approvals import ApprovalStore
@@ -59,6 +61,7 @@ def _make_app(db, **overrides):
         bus=EventBus(),
         push=None,
         agent_factory=lambda autonomy: FakeAgent(),
+        chat_effort="high",
     )
     kwargs.update(overrides)
     gw = Gateway(**kwargs)
@@ -274,13 +277,26 @@ async def _chat_done(client, body):
     return events[-1]
 
 
-async def test_chat_done_carries_autoname(db):
+async def _named(client, gw, body) -> dict:
+    """Run a new chat to `done`, then wait for its late `title` on /api/events
+    (naming starts after the answer and `done` never waits on it)."""
+    gw.broadcaster = RunBroadcaster()
+    sub = gw.broadcaster.subscribe()
+    done = await _chat_done(client, body)
+    assert done["type"] == "done"
+    ev = await asyncio.wait_for(sub.get(), 2)
+    assert ev["type"] == "title" and ev["session_id"]
+    return ev
+
+
+async def test_chat_autoname_arrives_after_done(db):
     sessions = SessionStore(db)
     namer = SessionNamer(StubLocal("Generated Title"), sessions)
-    app, _ = _make_app(db, sessions=sessions, namer=namer)
+    app, gw = _make_app(db, sessions=sessions, namer=namer)
     async with _client(app) as c:
-        done = await _chat_done(c, {"text": "hi", "session_id": None})
-    assert done["type"] == "done" and done["title"] == "Generated Title"
+        ev = await _named(c, gw, {"text": "hi", "session_id": None})
+    assert ev["title"] == "Generated Title"
+    assert (await sessions.list())[0]["title"] == "Generated Title"
 
 
 async def test_chat_autoname_traced_on_turn_run(db):
@@ -296,10 +312,10 @@ async def test_chat_autoname_traced_on_turn_run(db):
             return out
 
     namer = SessionNamer(StubLocal("Generated Title"), sessions, runs)
-    app, _ = _make_app(db, sessions=sessions, runs=runs, namer=namer,
-                       agent_factory=lambda autonomy: RunAgent())
+    app, gw = _make_app(db, sessions=sessions, runs=runs, namer=namer,
+                        agent_factory=lambda autonomy: RunAgent())
     async with _client(app) as c:
-        await _chat_done(c, {"text": "hi", "session_id": None})
+        await _named(c, gw, {"text": "hi", "session_id": None})
     kinds = [e["kind"] for e in await runs.events(run_id)]
     assert "session_named" in kinds
 
@@ -307,21 +323,30 @@ async def test_chat_autoname_traced_on_turn_run(db):
 async def test_chat_fallback_title_when_namer_none(db):
     sessions = SessionStore(db)
     namer = SessionNamer(StubLocal(None), sessions)  # Ollama "down"
-    app, _ = _make_app(db, sessions=sessions, namer=namer)
+    app, gw = _make_app(db, sessions=sessions, namer=namer)
     async with _client(app) as c:
-        done = await _chat_done(c, {"text": "Plan a trip to Tokyo", "session_id": None})
+        ev = await _named(c, gw, {"text": "Plan a trip to Tokyo", "session_id": None})
     # Degrades to a first-message snippet, not None / "New chat" hex.
-    assert done["title"] == "Plan a trip to Tokyo"
+    assert ev["title"] == "Plan a trip to Tokyo"
     assert (await sessions.list())[0]["title"] == "Plan a trip to Tokyo"
 
 
-async def test_early_title_arrives_before_turn_complete(db):
-    """The title task starts from the on_run_start hook, so on a new chat the
-    `title` event lands WHILE the answer is still streaming — the fix for
-    chats sitting on "New chat" until after run_turn's extraction tail.
-    (FakeAgent never fires hooks; this hook-firing fake pins the real path.)"""
+async def test_title_starts_only_after_the_answer(db):
+    """Naming starts at on_answer_complete, never at on_run_start: on the
+    utility lane a title generated beside the first prefill shares the GPU and
+    slowed time-to-first-token (2026-11-25). The namer is NOT called before the
+    answer lands; the title still arrives in-stream before `done` when it is
+    quick (here, instant) — `done` carries it then. (FakeAgent never fires
+    hooks; this hook-firing fake pins the real path.)"""
     sessions = SessionStore(db)
-    namer = SessionNamer(StubLocal("Early Title"), sessions)
+    calls: list[str] = []
+
+    class OrderedStub(StubLocal):
+        async def title(self, *args, **kwargs):
+            calls.append("title")
+            return await super().title(*args, **kwargs)
+
+    namer = SessionNamer(OrderedStub("Early Title"), sessions)
 
     class HookAgent(FakeAgent):
         async def run_turn(self, session, user_input, **kwargs):
@@ -330,8 +355,10 @@ async def test_early_title_arrives_before_turn_complete(db):
             if self.on_model_call is not None:
                 self.on_model_call()
             out = await super().run_turn(session, user_input, **kwargs)
+            calls.append("answer")
             if self.on_answer_complete is not None:
                 self.on_answer_complete()
+            await asyncio.sleep(0.05)  # run_turn's extraction tail
             return out
 
     app, _ = _make_app(db, sessions=sessions, namer=namer,
@@ -348,11 +375,8 @@ async def test_early_title_arrives_before_turn_complete(db):
         "session", "model_wait", "delta", "title", "turn_complete", "done",
     }
     assert kinds.count("turn_complete") == 1  # hook fires it, fallback skipped
-    assert kinds.index("title") < kinds.index("turn_complete"), (
-        "naming must start off the critical path at on_run_start (shielded; "
-        "title() never raises) — else a new chat sits on 'New chat' until "
-        "the extraction tail ends"
-    )
+    assert calls == ["answer", "title"], "naming must wait for the answer (TTFT)"
+    assert kinds.index("turn_complete") < kinds.index("title") < kinds.index("done")
     assert events[kinds.index("title")]["title"] == "Early Title"
     assert events[-1]["title"] == "Early Title"  # done still carries it
     assert (await sessions.list())[0]["title"] == "Early Title"

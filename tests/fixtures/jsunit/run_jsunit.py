@@ -2,24 +2,32 @@
 """Offline JS unit tier (plan bk-019-run-lifecycle Step 2; BK-020 minimal).
 
 Runs the REAL webui modules' pure logic under the cached chrome-headless-shell
-— there is no node on this host (.claude/gotchas.md) and the modules are
-browser ES modules. The recipe is copied from the proven
+(`~/Library/Caches/ms-playwright/*chrome-headless-shell*`) — there is no node on
+this host (.claude/gotchas.md) and the modules are browser ES modules. The
+recipe is copied from the proven
 tests/fixtures/pwa_resume/run_probe.py: symlink the real webui files into a
 scratch dir, serve with http.server (ES modules reject file://), run
-chrome-headless-shell --dump-dom, parse the results block out of the dump.
+chrome-headless-shell --dump-dom — a hand-run `--dump-dom` NEEDS `--timeout` or
+it hangs on a page error; this driver bounds it with the `timeout=` below — and
+parse the results block out of the dump.
 
 Differences from the probe fixture, deliberate:
-  * NO DOM fixture (suite.html is a bare page with a <pre>) — this tier only
-    ever drive DOM-free modules (replay.js and runstate.js, which design §2.6
-    keeps renderer-free precisely so). A module that
-    touches the page at import time belongs in the probe tier.
-  * --virtual-time-budget is KEPT: rAF callbacks never fire under it
-    (gotchas), and rAF-free is this tier's admission rule, so it cannot bite
+  * Only the scaffold the tests need (BK-052): suite.html carries the
+    composer/chat ids attach.js grabs at import — everything else stays
+    logic-only (replay.js, runstate.js, ... design §2.6 keeps runstate
+    renderer-free precisely so). rAF-free remains the admission rule; a
+    module that needs rAF belongs in the probe tier.
+  * --virtual-time-budget is KEPT: rAF callbacks never fire under it,
+    and rAF-free is this tier's admission rule, so it cannot bite
     — it is what lets async (promise-driven) tests finish before the
     dump. The plan's "no --virtual-time-budget for rAF code" excludes rAF
     code from THIS tier; it is not a ban on the flag for rAF-free code.
   * main() RETURNS an exit code and raises HarnessError instead of sys.exit,
     so tests/test_jsunit.py can call it in-process; standalone use wraps it.
+
+FAIL lines print the innermost check()/eq() label, NOT the enclosing test()
+name — a mutation driver that matches test names reads a valid red as ANOMALY
+(BK-020).
 
 Exit codes (pwa_resume precedent):
   0  every check PASS
@@ -43,6 +51,8 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent                  # tests/fixtures/jsunit
+# Depth matters: a scratch driver at scratch/<x>/ resolves the repo root with parents[2] — a wrong
+# depth makes os.symlink succeed silently and http.server 404 the module ("page never reported").
 REPO = Path(__file__).resolve().parents[3]
 WEBUI = REPO / "src" / "harness" / "gateway" / "webui"
 WORK = REPO / "scratch" / "jsunit_probe"                # gitignored; rebuilt each run

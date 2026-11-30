@@ -1,0 +1,8 @@
+{
+  "areas": {"chat": "high", "cron": "max", "watch": "medium", "compaction": "low", "utility": "low"},
+  "thinking_budget": 50000,
+  "models": {
+    "inkling":            {"low": "low", "medium": "medium", "high": "high", "max": "xhigh"},
+    "qwen3.8-flash-next": {"low": "low", "medium": "medium", "high": "high", "max": "xhigh"}
+  }
+}

@@ -113,7 +113,7 @@ class Agent:
         #: Run id while a turn is executing (None between turns) — read by
         #: the deferred approver to link approvals rows to their run.
         self.current_run_id: str | None = None
-        #: Per-turn effort override (off | low | medium | xhigh; None = the
+        #: Per-turn effort override (low | medium | high; None = the
         #: provider default) while a turn is executing — read by
         #: browser_delegate so a browser child inherits the parent's effort.
         self.current_effort: str | None = None
@@ -150,7 +150,7 @@ class Agent:
         attachments: list[dict] | None = None,
     ) -> str:
         """Run one user turn to completion (through any tool calls). ``effort``
-        overrides the provider's default for every model call in this turn."""
+        is every model call's level; the local lane has no default (None raises)."""
         self.current_effort = effort
         self._stop_requested = False
         self._stop_event.clear()
@@ -277,10 +277,8 @@ class Agent:
         # the END of the system prompt — see _system_for) and prepend the
         # similar-facts block. The extractor already holds the raw input.
         if self.memory is not None and not session.messages:
-            user_input, pc, bc = await inject_first_turn(self.memory, session, user_input)
-            await self._trace(
-                run_id, "memory_injected", {"profile_chars": pc, "block_chars": bc}
-            )
+            user_input, stats = await inject_first_turn(self.memory, session, user_input)
+            await self._trace(run_id, "memory_injected", stats)
         return user_input
 
     def _system_for(self, session: Session) -> str:
@@ -354,8 +352,8 @@ class Agent:
         if self.on_answer_complete is not None:
             self.on_answer_complete()
         if self.memory_extractor is not None and final_text:
-            # extract() traces its own failures; it never raises.
-            await self.memory_extractor.extract(run_id, original_input, final_text)
+            # Off the critical path (2026-10-01); schedule() never raises.
+            self.memory_extractor.schedule(run_id, original_input, final_text)
         return final_text
 
     async def _finish_max_steps(self, final_text: str, run_id: str | None) -> str:

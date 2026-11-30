@@ -83,6 +83,9 @@ async def client(db):
         bus=EventBus(),
         push=None,  # push endpoints not exercised here
         agent_factory=lambda autonomy: FakeAgent(),
+        # Not "high" (the shipped areas.chat): a pass-through from the wrong
+        # source cannot land on this value by accident.
+        chat_effort="max",
         memory=memory,
         broadcaster=RunBroadcaster(),
         tool_catalog=[
@@ -103,7 +106,13 @@ async def client(db):
 async def test_health(client):
     # `sonnet` gates the Sonnet chat entry; the test Gateway has no key.
     resp = await client.get("/api/health")
-    assert resp.json() == {"ok": True, "sonnet": False, "name": None}
+    assert resp.json() == {
+        "ok": True, "sonnet": False, "name": None, "chat_effort": "max",
+    }
+    # `chat_effort` is the gateway's chat area (effort.json → areas.chat): the
+    # picker's starting level on a device with no saved choice.
+    client.gw.chat_effort = "low"
+    assert (await client.get("/api/health")).json()["chat_effort"] == "low"
     client.gw.sonnet_available = True
     client.gw.user_name = "Sam"
     resp = await client.get("/api/health")
@@ -134,14 +143,34 @@ async def test_chat_sonnet_selects_provider_and_pins_effort(client):
     client.gw.sonnet_available = True
     resp = await client.post(
         "/api/chat",
-        json={"text": "hi", "model": "sonnet", "effort": "xhigh"},
+        json={"text": "hi", "model": "sonnet", "effort": "high"},
     )
     assert resp.status_code == 200
     assert seen["chat_model"] == "sonnet"
     assert agent.kwargs["effort"] is None  # pinned to the provider's medium
 
 
+async def late_title(sub: asyncio.Queue, timeout: float = 2.0) -> list[dict]:
+    """Drain a broadcaster subscription until the run's `title` arrives (plus
+    anything already queued after it). Naming starts only once the answer is
+    complete and is never awaited by the run, so a new chat's title reaches
+    /api/events AFTER the chat stream's `done`."""
+    events: list[dict] = []
+
+    async def until_title() -> None:
+        while True:
+            events.append(ev := await sub.get())
+            if ev["type"] == "title":
+                return
+
+    await asyncio.wait_for(until_title(), timeout)
+    while not sub.empty():
+        events.append(sub.get_nowait())
+    return events
+
+
 async def test_chat_streams_session_deltas_done(client):
+    sub = client.gw.broadcaster.subscribe()
     events = []
     async with client.stream(
         "POST", "/api/chat", json={"text": "hi", "session_id": None}
@@ -151,16 +180,14 @@ async def test_chat_streams_session_deltas_done(client):
                 events.append(json.loads(line[6:]))
 
     kinds = [e["type"] for e in events]
-    # A new chat now emits its own `title` event (early naming) between
-    # turn_complete and the finite `done`. FakeAgent never fires the
-    # on_answer_complete/on_run_start hooks, so turn_complete comes from the
-    # fallback and the title task starts after run_turn — the real Agent emits
-    # title earlier (mid-stream). Both orders are covered; here it's the tail.
-    assert kinds == [
-        "session", "delta", "delta", "turn_complete", "title", "done",
-    ]
+    # Naming starts after the answer and `done` never waits on it (`done`
+    # frees the composer): the stream ends title-less, and the title arrives
+    # on /api/events, tagged with the session.
+    assert kinds == ["session", "delta", "delta", "turn_complete", "done"]
     assert events[-1]["text"] == "hello world"
-    assert events[-1]["title"] == "hi"  # namer=None → fallback title
+    titles = [e for e in await late_title(sub) if e["type"] == "title"]
+    assert titles[0]["title"] == "hi"  # namer=None → fallback title
+    assert titles[0]["session_id"] == events[0]["session_id"]
 
     session_id = events[0]["session_id"]
     msgs = (
@@ -180,21 +207,30 @@ async def _drain_chat(client, body: dict) -> list[dict]:
 
 async def test_chat_passes_effort_to_run_turn(client):
     """The web UI's effort picker rides /api/chat → start_chat_run →
-    run_turn(effort=); omitted means None (the provider default)."""
+    run_turn(effort=); omitted means the gateway's chat area — never None
+    (the local lane has no default effort and would fail the turn)."""
     agent = FakeAgent()
     client.gw.agent_factory = lambda autonomy: agent
-    events = await _drain_chat(client, {"text": "hi", "effort": "xhigh"})
+    events = await _drain_chat(client, {"text": "hi", "effort": "high"})
     assert events[-1]["type"] == "done"
-    assert agent.kwargs["effort"] == "xhigh"
+    assert agent.kwargs["effort"] == "high"
 
     agent2 = FakeAgent()
     client.gw.agent_factory = lambda autonomy: agent2
-    await _drain_chat(client, {"text": "hi"})
-    assert agent2.kwargs["effort"] is None
+    events = await _drain_chat(client, {"text": "hi"})
+    assert events[-1]["type"] == "done"
+    assert agent2.kwargs["effort"] == "max"  # the fixture's chat_effort
+
+    # Read per request, and an explicit null is the same as omitted.
+    client.gw.chat_effort = "medium"
+    agent3 = FakeAgent()
+    client.gw.agent_factory = lambda autonomy: agent3
+    await _drain_chat(client, {"text": "hi", "effort": None})
+    assert agent3.kwargs["effort"] == "medium"
 
 
 async def test_chat_rejects_unknown_effort(client):
-    resp = await client.post("/api/chat", json={"text": "hi", "effort": "high"})
+    resp = await client.post("/api/chat", json={"text": "hi", "effort": "turbo"})
     assert resp.status_code == 422
 
 
@@ -219,6 +255,7 @@ async def test_chat_streams_thinking_before_deltas(db):
     memory = MemoryStore(db)
     await memory.setup()
     gw = Gateway(
+        chat_effort="high",
         sessions=SessionStore(db),
         runs=RunStore(db),
         approval_store=ApprovalStore(db),
@@ -253,8 +290,7 @@ async def test_chat_streams_thinking_before_deltas(db):
         "delta",
         "delta",
         "turn_complete",
-        "title",  # new chat → early naming (tail position for FakeAgent)
-        "done",
+        "done",  # the new chat's title follows on /api/events
     ]
     assert [e["text"] for e in events if e["type"] == "thinking_delta"] == [
         "let me ",
@@ -300,9 +336,11 @@ async def test_chat_detach_reroutes_to_broadcaster_and_persists(client):
     kinds = [e["type"] for e in events]
     # The head delta that was already queued when the socket died rides out
     # first (no head-gap on the recovered view), then the second delta,
-    # turn_complete + title (new chat) + done + terminal run_done.
+    # turn_complete + done + terminal run_done, then the new chat's title.
+    events += await late_title(sub)
+    kinds = [e["type"] for e in events]
     assert kinds == [
-        "delta", "delta", "turn_complete", "title", "done", "run_done",
+        "delta", "delta", "turn_complete", "done", "run_done", "title",
     ]
     assert [e["text"] for e in events[:2]] == ["hello ", "world"]
     assert all(e["session_id"] == run.session.id for e in events)
@@ -336,9 +374,10 @@ async def test_detach_endpoint_reroutes_when_socket_death_unnoticed(client):
     events = []
     while not sub.empty():
         events.append(sub.get_nowait())
+    events += await late_title(sub)
     kinds = [e["type"] for e in events]
     assert kinds == [
-        "delta", "delta", "turn_complete", "title", "done", "run_done",
+        "delta", "delta", "turn_complete", "done", "run_done", "title",
     ]
     assert events[0]["text"] == "hello "  # the queued head, not a head-gap
     assert all(e["session_id"] == run.session.id for e in events)
@@ -357,14 +396,16 @@ async def test_late_detach_reroutes_whole_turn_and_stays_idempotent(client):
 
     gate.set()
     await run.task  # finishes while still attached: nothing was ever read
+    title = await late_title(sub)  # the closed stream's title: /api/events only
     run.detach()
     run.detach()
 
     events = []
     while not sub.empty():
         events.append(sub.get_nowait())
+    assert [e["type"] for e in title] == ["title"]
     assert [e["type"] for e in events] == [
-        "delta", "delta", "turn_complete", "title", "done",
+        "delta", "delta", "turn_complete", "done",
     ]
     assert run.queue.qsize() == 1
     assert run.queue.get_nowait() is None
@@ -383,10 +424,12 @@ async def test_chat_attached_run_publishes_nothing(client):
     events = []
     while (ev := run.queue.get_nowait()) is not None:
         events.append(ev)
-    assert [e["type"] for e in events] == [
-        "delta", "delta", "turn_complete", "title", "done",
-    ]
+    assert [e["type"] for e in events] == ["delta", "delta", "turn_complete", "done"]
     assert all("session_id" not in e for e in events)  # wire format unchanged
+    # The one exception: a new chat's title lands after the stream closed, so
+    # it can only go to /api/events (nothing may enter a closed queue).
+    assert [e["type"] for e in await late_title(sub)] == ["title"]
+    assert run.queue.empty()
 
 
 async def test_chat_409_while_previous_turn_still_running(client):
@@ -432,18 +475,22 @@ async def test_chat_409_while_a_background_run_owns_the_session(client):
 
 
 async def test_background_sessions_default_empty():
-    """Tests and the CLI build a Gateway without an orchestrator: the field
-    defaults to its own empty set, never a shared mutable default."""
+    """Tests and the CLI build a Gateway without an orchestrator: the fields
+    default to their own empty containers, never a shared mutable default."""
     a = Gateway(**_minimal_gateway_kwargs())
     b = Gateway(**_minimal_gateway_kwargs())
     assert a.background_sessions == set()
     assert a.background_sessions is not b.background_sessions
+    # BK-057's stop registry, same rule: two Gateways must never share one.
+    assert a.background_runs == {}
+    assert a.background_runs is not b.background_runs
 
 
 def _minimal_gateway_kwargs() -> dict:
     return dict(
         sessions=None, runs=None, approval_store=None, waiter=None,
         triggers=None, bus=None, push=None, agent_factory=lambda a: None,
+        chat_effort="high",
     )
 
 
@@ -485,6 +532,24 @@ async def test_stop_endpoint_cancels_a_live_turn(client):
     assert run.session.id not in client.gw.chat_runs
 
 
+async def test_a_new_chat_stopped_before_its_answer_is_still_named(client):
+    """Naming waits for the answer, so a first turn Stopped before one would
+    never start it — run()'s finally starts it instead; the title lands on
+    /api/events (the stream already closed) and never in the closed queue."""
+    gate = asyncio.Event()
+    run = await _park_chat_run(client, gate)
+    sub = client.gw.broadcaster.subscribe()
+    await client.post(f"/api/chat/{run.session.id}/stop")
+    with pytest.raises(asyncio.CancelledError):
+        await run.task
+    titles = [e for e in await late_title(sub) if e["type"] == "title"]
+    assert titles[0]["title"] == "hi" and titles[0]["session_id"] == run.session.id
+    queued = []
+    while not run.queue.empty():
+        queued.append(ev := run.queue.get_nowait())
+    assert queued[-1] is None and "title" not in [e["type"] for e in queued[:-1]]
+
+
 async def test_stop_endpoint_defers_while_tool_executes(client):
     """request_stop() False (tool running) → the endpoint returns 202 WITHOUT
     cancelling; the loop unwinds itself after add_step (tested in
@@ -519,6 +584,115 @@ async def test_stop_endpoint_409_after_answer_complete(client):
 
     gate.set()
     await run.task
+
+
+# -- Stop for a background run (BK-057) ---------------------------------------
+
+
+async def _park_bg_entry(client, sid: str, stops_now: bool = True):
+    """A live background-run entry in the shared registry — the shape the
+    Orchestrator writes and agentd shares by reference: a task parked forever
+    plus an agent with the request_stop surface. Returns the task."""
+    from harness.core.orchestrator import BackgroundRun
+
+    task = asyncio.create_task(asyncio.Event().wait())
+    agent = FakeAgent()
+    if not stops_now:
+        agent.request_stop = lambda: False  # simulate: a tool is executing
+    client.gw.background_runs[sid] = BackgroundRun(task=task, agent=agent)
+    return task
+
+
+async def test_stop_endpoint_stops_a_live_background_run(client):
+    """BK-057: a bg-owned session is stoppable — 202 {"stopped": True} via
+    the shared registry and the task is cancelled. (The run's own finally
+    then frees the 409 guard and publishes run_done — pinned in
+    test_orchestrator, not reachable from this synthetic entry.)"""
+    task = await _park_bg_entry(client, "bg-live")
+
+    resp = await client.post("/api/chat/bg-live/stop")
+    assert resp.status_code == 202 and resp.json() == {"stopped": True}
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+async def test_stop_endpoint_defers_a_background_stop_while_a_tool_executes(client):
+    """request_stop() False → 202 WITHOUT cancelling the bg task, exactly the
+    chat route's rule: the loop unwinds itself once the step persists."""
+    task = await _park_bg_entry(client, "bg-defer", stops_now=False)
+
+    resp = await client.post("/api/chat/bg-defer/stop")
+    assert resp.status_code == 202
+    assert not task.done()  # not cancelled — deferred to the loop
+
+    task.cancel()  # cleanup: the synthetic task has no loop of its own
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+async def test_stop_endpoint_404_for_a_finished_background_run(client):
+    """404 when nothing is live, both kinds: an entry whose run is already
+    gone (the entry pops in the run's finally — a stop racing that teardown
+    must not claim it stopped a run) and a never-known session id."""
+    task = asyncio.create_task(asyncio.sleep(0))
+    await task
+    from harness.core.orchestrator import BackgroundRun
+
+    client.gw.background_runs["bg-done"] = BackgroundRun(task=task, agent=FakeAgent())
+    assert (await client.post("/api/chat/bg-done/stop")).status_code == 404
+    assert (await client.post("/api/chat/never-existed/stop")).status_code == 404
+
+
+async def test_two_live_runs_stop_independently(client):
+    """MAX_CONCURRENT_RUNS = 2 is real: a chat turn on A and a background run
+    on B live at once. Stopping the chat run must touch neither B's task nor
+    B's registry entry, and stopping the bg run frees its 409 guard while
+    leaving nothing of A's behind. The registry is shared BY REFERENCE, the
+    agentd way — the route reads the orchestrator's own dict."""
+    from harness.core.orchestrator import Orchestrator
+
+    gate_chat, gate_bg = asyncio.Event(), asyncio.Event()
+    orchestrator = Orchestrator(
+        bus=client.gw.bus,
+        sessions=client.gw.sessions,
+        agent_factory=lambda _autonomy: FakeAgent(gate=gate_bg),
+        waiter=client.gw.waiter,
+        efforts={"chat": "high", "cron": "max", "watch": "medium"},
+    )
+    client.gw.background_sessions = orchestrator.background_sessions
+    client.gw.background_runs = orchestrator.background_runs
+
+    chat = await _park_chat_run(client, gate_chat)
+    await orchestrator.handle(CronFired(trigger_id="bg1", playbook="p"))
+    for _ in range(200):
+        await asyncio.sleep(0.01)
+        if orchestrator.background_runs:
+            break
+    assert orchestrator.background_runs, "the bg run never registered"
+    (bg_sid,) = orchestrator.background_runs
+    bg_task = orchestrator.background_runs[bg_sid].task
+    assert client.gw.busy_reason(bg_sid) is not None  # the 409 guard holds
+
+    # Stop the CHAT run: B's task and registry entry are untouched.
+    resp = await client.post(f"/api/chat/{chat.session.id}/stop")
+    assert resp.status_code == 202
+    with pytest.raises(asyncio.CancelledError):
+        await chat.task
+    assert not bg_task.done()
+    assert bg_sid in client.gw.background_runs
+    assert bg_sid in client.gw.background_sessions
+    assert client.gw.busy_reason(bg_sid) is not None  # still held, still stoppable
+
+    # Stop the BG run through the same route: its registries release, freeing
+    # the 409 guard — and A's chat registries were reaped by its own teardown.
+    resp = await client.post(f"/api/chat/{bg_sid}/stop")
+    assert resp.status_code == 202
+    with pytest.raises(asyncio.CancelledError):
+        await bg_task
+    assert client.gw.background_runs == {}
+    assert client.gw.background_sessions == set()
+    assert client.gw.busy_reason(bg_sid) is None
+    assert chat.session.id not in client.gw.active_chats
 
 
 async def test_chat_stream_pings_while_the_model_is_silent(client, monkeypatch):
@@ -708,6 +882,7 @@ async def test_events_unavailable_without_broadcaster(db):
     from harness.gateway.app import create_app
 
     gw = Gateway(
+        chat_effort="high",
         sessions=SessionStore(db),
         runs=RunStore(db),
         approval_store=ApprovalStore(db),
@@ -1002,6 +1177,7 @@ async def test_no_buffering_middleware_on_the_app(db):
     memory = MemoryStore(db)
     await memory.setup()
     gw = Gateway(
+        chat_effort="high",
         sessions=SessionStore(db),
         runs=RunStore(db),
         approval_store=ApprovalStore(db),

@@ -99,6 +99,7 @@ class EnvelopeGate:
                 GATE_EGRESS_BUDGET,
                 f"delegation budget reached ({n}/{env.budget} actions)",
                 f"approved by user (delegation budget reached {n}/{env.budget})",
+                gate_detail={"used": n, "limit": env.budget, "scope": "delegation"},
             )
 
         terminal, ref_widened = await self._refs(tool_name, args, classification, host)
@@ -116,6 +117,7 @@ class EnvelopeGate:
         gate_kind: str,
         deny_reason: str,
         approved_reason: str,
+        gate_detail: dict | None = None,
     ) -> tuple[str, str]:
         """Prompt a boundary that RESOLVES the call (taint / budget):
         approve ⇒ (approved, ...), deny/no-approver ⇒ denied. 'always' is
@@ -124,7 +126,10 @@ class EnvelopeGate:
         approver = self._engine.approver
         if approver is None:
             return "denied", deny_reason
-        answer = await approver(tool_name, args, classification, gate_kind=gate_kind)
+        answer = await approver(
+            tool_name, args, classification,
+            gate_kind=gate_kind, gate_detail=gate_detail,
+        )
         if answer in ("yes", "always"):
             return "approved", approved_reason
         return "denied", "denied by user"
@@ -136,6 +141,7 @@ class EnvelopeGate:
         classification: Any,
         gate_kind: str,
         deny_reason: str,
+        gate_detail: dict | None = None,
     ) -> str | None:
         """Prompt a boundary that WIDENS then CONTINUES (origin change / first
         ref use): returns None on approval so the caller admits the host and
@@ -144,7 +150,10 @@ class EnvelopeGate:
         approver = self._engine.approver
         if approver is None:
             return deny_reason
-        answer = await approver(tool_name, args, classification, gate_kind=gate_kind)
+        answer = await approver(
+            tool_name, args, classification,
+            gate_kind=gate_kind, gate_detail=gate_detail,
+        )
         if answer in ("yes", "always"):
             return None
         return "denied by user"
@@ -190,7 +199,8 @@ class EnvelopeGate:
                 f"{env.origin} delegation"
             )
             reason = await self._widen_continue(
-                tool_name, args, classification, GATE_ORIGIN_CHANGE, deny
+                tool_name, args, classification, GATE_ORIGIN_CHANGE, deny,
+                gate_detail={"origin": env.origin, "host": host, "how": "moved"},
             )
             if reason is not None:
                 return ("denied", reason), widened
@@ -207,7 +217,8 @@ class EnvelopeGate:
                     f"{env.origin} delegation"
                 )
                 reason = await self._widen_continue(
-                    tool_name, args, classification, GATE_ORIGIN_CHANGE, deny
+                    tool_name, args, classification, GATE_ORIGIN_CHANGE, deny,
+                    gate_detail={"origin": env.origin, "host": target, "how": "navigate"},
                 )
                 if reason is not None:
                     return ("denied", reason), widened
@@ -260,8 +271,12 @@ class EnvelopeGate:
             deny = f"first use of {', '.join(sorted(used))} on {dest}"
             if host is not None and dest != host:
                 deny += f" (an embedded frame on {host})"
+            detail = {"refs": ", ".join(sorted(used)), "host": dest}
+            if host is not None and dest != host:
+                detail["page"] = host
             reason = await self._widen_continue(
-                tool_name, args, classification, GATE_REF_RESOLVE, deny
+                tool_name, args, classification, GATE_REF_RESOLVE, deny,
+                gate_detail=detail,
             )
             if reason is not None:
                 return ("denied", reason), False

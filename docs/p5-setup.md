@@ -6,9 +6,11 @@ newsletter / ignore), and only urgent or actionable mail raises an agent
 run and an iPad push. Newsletters never cause a run, and most mail never
 leaves the machine.
 
-> **Status (2026-10-02): triage runs on the on-device Apple Foundation
-> Model** (`providers/apple_fm.py`) — no Ollama and no cloud call needed.
-> `HARNESS_APPLE_FM=off` disables it; Ollama's `qwen3:4b` remains the dormant
+> **Status (2026-11-24): triage runs on the utility backend `HARNESS_UTILITY`
+> picks** — `server` (default: the llama-server's utility lane,
+> `providers/server_utility.py`) or `apple` (the on-device Apple Foundation
+> Model, `providers/apple_fm.py`). No Ollama and no cloud call needed; no
+> fallback between the two. Ollama's `qwen3:4b` remains the dormant
 > alternative behind the same `Classifier` interface. See docs/macos-host.md.
 
 ## Ollama (optional, dormant)
@@ -23,7 +25,7 @@ leaves the machine.
 agentd ── every 120s ──▶ users.history.list(startHistoryId=cursor)
                               │  new INBOX message ids (cursor in watch_state)
                               ▼
-                    local triage (Apple Foundation Model, JSON-schema
+                    local triage (HARNESS_UTILITY backend, JSON-schema
                     constrained; never raises — last_error + skip on failure)
                               │  urgent | actionable          newsletter/ignore
                               ▼                                  └─ logged, no run
@@ -56,7 +58,8 @@ duplicates, forgets stale/contradicted facts, pushes a short summary.
    shows `[watcher:gmail] urgent (local): ...` and the iPad gets a push.
 2. A newsletter arrival logs `newsletter (local)` and causes **no** run
    (no new row in `runs`).
-3. `(local)` in those log lines is the proof triage ran on-box (Apple FM).
+3. `(local)` in those log lines is the proof triage ran on-box (the utility
+   lane, or Apple FM on `HARNESS_UTILITY=apple`).
    `(cloud)` no longer exists as a fallback tier; a failed triage logs
    `triage failed` and raises as actionable (`(fallback)`).
 4. `uv run pytest tests/test_watchers.py` — offline suite for classifier,

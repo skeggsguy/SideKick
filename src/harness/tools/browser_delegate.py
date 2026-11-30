@@ -226,7 +226,7 @@ class BrowserDelegateTool(Tool):
         self.parent_run_id = parent_run_id
         self._client_config = client_config
         # Read at spawn time: the child inherits the parent TURN's effort, so a
-        # Low chat doesn't spawn xhigh browser steps (None = provider default).
+        # Low chat doesn't spawn high browser steps (None = provider default).
         self.parent_effort = parent_effort
 
     async def run(self, args: dict[str, Any]) -> str:

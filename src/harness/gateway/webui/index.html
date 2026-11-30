@@ -15,10 +15,11 @@
   <script src="/theme.js"></script>
   <!-- Bump ?v= below on ANY stylesheet edit, or the iPad home-screen PWA keeps serving stale CSS. -->
   <link rel="stylesheet" href="/base.css?v=3">
-  <link rel="stylesheet" href="/chat.css?v=11">
-  <link rel="stylesheet" href="/attach.css?v=1">
+  <link rel="stylesheet" href="/chat.css?v=12">
+  <link rel="stylesheet" href="/attach.css?v=2">
   <link rel="stylesheet" href="/compaction.css?v=1">
-  <link rel="stylesheet" href="/panels.css?v=3">
+  <link rel="stylesheet" href="/panels.css?v=5">
+  <link rel="stylesheet" href="/copybar.css?v=4">
 </head>
 <body>
   <!-- SK block glyph, defined once; both logo spots render it via <use>. -->
@@ -63,13 +64,14 @@
         <button id="rename-btn" class="icon-btn" aria-label="Rename chat" title="Rename chat" hidden>✎</button>
         <!-- Effort levels for the local model, plus one Sonnet entry (pinned
              to medium, opt-in cloud) revealed by /api/health when the host
-             has an API key. -->
+             has an API key. No option is pre-selected: picker.js starts on
+             the device's saved pick, else /api/health's chat_effort. -->
         <select id="chat-effort" aria-label="Model and thinking effort"
                 title="Model and thinking effort. Changing it makes the next reply reread the whole chat once.">
-          <option value="off">Off</option>
-          <option value="low" selected>Low</option>
+          <option value="low">Low</option>
           <option value="medium">Medium</option>
-          <option value="xhigh">XHigh</option>
+          <option value="high">High</option>
+          <option value="max">Max</option>
           <option value="sonnet" hidden>Sonnet</option>
         </select>
       </div>
@@ -88,14 +90,21 @@
       <button type="button" id="chat-jump" aria-label="Jump to latest" hidden>↓ Latest</button>
       <!-- Live turn status (status.js): an IN-FLOW row at the bottom of the
            transcript, owning its own space (floats always end up over text —
-           the composer autosizes 66→160px so no bottom offset survives).
-           Hidden = takes zero space. aria-hidden: the timer would spam the
-           aria-live log. -->
-      <div id="chat-status" hidden aria-hidden="true">
-        <span class="cs-dot"></span>
-        <span id="chat-status-label"></span>
-        <span id="chat-status-timer"></span>
-        <span id="chat-status-sub" hidden></span>
+           the composer autosizes 66→160px so no bottom offset survives). Its
+           space opens and closes with the run, ANIMATED (BK-055: the .acc
+           wrapper collapses it over --cs-dur, so the transcript SETTLES into
+           the freed space instead of dropping; `hidden` on the row = closed,
+           the one state the probe spies). aria-hidden: the timer would spam
+           the aria-live log. -->
+      <div class="acc cs-acc">
+        <div class="acc-in">
+          <div id="chat-status" hidden aria-hidden="true">
+            <span class="cs-dot"></span>
+            <span id="chat-status-label"></span>
+            <span id="chat-status-timer"></span>
+            <span id="chat-status-sub" hidden></span>
+          </div>
+        </div>
       </div>
       <!-- Pending attachment chips (attach.js): photo previews and document
            chips for the draft message, each removable; emptied when the send
@@ -280,6 +289,6 @@
   <!-- Entry module; submodules (dom/state/transcript/approvals/settings.js) are
        fetched via relative imports and revalidated per load (no-cache + ETag),
        so only this entry tag needs the ?v= bump. -->
-  <script type="module" src="/app.js?v=80"></script>
+  <script type="module" src="/app.js?v=89"></script>
 </body>
 </html>

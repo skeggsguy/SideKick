@@ -6,8 +6,11 @@
    browser ES modules. The tier runs the REAL modules under the cached
    chrome-headless-shell — recipe copied from
    tests/fixtures/pwa_resume/run_probe.py (symlink mirror, http.server,
-   --dump-dom) — with NO DOM fixture and no fetch mock: only DOM-free
-   modules belong here.
+   --dump-dom). The admission rule is rAF-free, not DOM-free: attach.test.js
+   (BK-052) drives attach.js against the composer scaffold in suite.html with
+   a swapped window.fetch (following the replay.test.js /live precedent —
+   swap, restore in finally); everything else stays logic-only. Anything
+   rAF-paced still belongs to the probe tier.
 
    The contract with run_jsunit.py: results land in <pre id="jsunit-results">
    wrapped in JSUNIT-RESULTS-BEGIN / JSUNIT-RESULTS-END markers, one
@@ -15,7 +18,7 @@
    final `JSUNIT-RESULT: PASS|FAIL` line. Detail strings are clipped and
    newline-free — a multi-line detail breaks the block parser (the probe
    textContent trap, tests/fixtures/pwa_resume/probe.js check()). rAF never fires under
-   --virtual-time-budget (gotchas): fine here, rAF-free is this tier's
+   --virtual-time-budget: fine here, rAF-free is this tier's
    admission rule, ENFORCED by suite.html's throwing requestAnimationFrame
    stub (a violation is a loud page error, not a silent no-op); the budget is
    what lets async (promise-driven, Step 3) tests finish before the dump. */
@@ -79,13 +82,13 @@ function clip(v) {
 // that is the project's test seam (plan bk-019 constraint), and it is this
 // tier's isolation mechanism too: replay.js and runstate.js read ui at every
 // call, so re-arming the fields is the whole reset. (runstate.js tests write
-// resync/liveTurn/expecting too — leaving them armed across tests would let
+// resync/liveTurns/expecting too — leaving them armed across tests would let
 // one test's stream leak into the next; runstate.test.js pins this reset.)
 function resetUi() {
   ui.sessionId = null;
   ui.expecting = false;
-  ui.resync = null;
-  ui.liveTurn = null;
+  ui.resync = {}; // multi-chat-stop: keyed by session
+  ui.liveTurns = []; // multi-chat-stop: one turn per chat stream
   ui.liveSeq = {};
   ui.liveDone = {};
   ui.bgLive = {};

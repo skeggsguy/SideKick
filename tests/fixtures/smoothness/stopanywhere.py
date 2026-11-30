@@ -120,6 +120,8 @@ def sc_stop(eng, b):
     check(f"[{eng}] stop: both still Send a tick later", mode(A) == "send" and mode(B) == "send", [mode(A), mode(B)])
     check(f"[{eng}] stop: B kept the streamed partial", last_w(B) >= w1, last_w(B))
     check(f"[{eng}] stop: no reload on either page", not_reloaded(A) and not_reloaded(B))
+    # WebKit can log "The network connection was lost." exactly in the rows where Stop tears a live SSE
+    # (BK-057 saw it, and it did not recur on a clean re-run) — RE-RUN before calling this a regression.
     check(f"[{eng}] stop: no page errors", not eA and not eB, (eA + eB)[:3])
     cA.close(); cB.close()
 

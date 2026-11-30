@@ -40,6 +40,7 @@ from dataclasses import dataclass
 from typing import Awaitable, Callable, Optional, Protocol
 
 from ..store.audit import AllowlistStore
+from ..tools._netguard import is_confabulated_host
 from .egress import EgressLedger, host_of
 from .envelope import DelegationEnvelope
 from .policy_envelope import (
@@ -73,8 +74,9 @@ class Approver(Protocol):
 
     gate_kind is set only when an egress gate (not the classification) parked
     the call — one of the GATE_* constants — so the approval surface can say
-    WHY a READ_ONLY tool is asking. Implementations must accept it as a
-    defaulted keyword."""
+    WHY a READ_ONLY tool is asking. gate_detail carries that gate's specifics
+    (hosts, counts — see store/approval_copy.py) so the surface can name them.
+    Implementations must accept both as defaulted keywords."""
 
     def __call__(
         self,
@@ -82,6 +84,7 @@ class Approver(Protocol):
         args: dict,
         classification: ActionClass,
         gate_kind: str | None = None,
+        gate_detail: dict | None = None,
     ) -> Awaitable[str]: ...
 
 # A new outbound tool joins EGRESS_TOOLS + declares approval context in gateway/
@@ -149,11 +152,13 @@ DESTINATION_GATED_TOOLS = frozenset(
     }
 )
 
-# Per-turn ceiling on executed egress calls before each further one needs
-# approval. Heavy scheduled research turns legitimately run 15–20 outbound
-# calls (observed), so the cap sits well above that while staying below
-# useful chunked-exfil volume; override with HARNESS_EGRESS_BUDGET (0 gates
-# every outbound call).
+# Per-turn ceiling on executed egress calls before the next one needs
+# approval — and the size of the BLOCK one approval grants (BK-058): an
+# approved budget-gated call auto-runs the next `egress_budget` calls, then
+# the gate re-prompts. Heavy scheduled research turns legitimately run
+# 15–20 outbound calls (observed), so the cap sits well above that while
+# staying below useful chunked-exfil volume; override with
+# HARNESS_EGRESS_BUDGET (0 gates every call — a block of 0 grants nothing).
 DEFAULT_EGRESS_BUDGET = 40
 
 # Machine-readable egress gate kinds. Persisted on the approvals row
@@ -164,6 +169,14 @@ GATE_SECRET_READ = "secret_read"
 GATE_INTERNAL_PROBE = "internal_probe"
 GATE_EGRESS_BUDGET = "egress_budget"
 GATE_NEW_DESTINATION = "new_destination"
+def _is_relay_url(args: dict) -> bool:
+    """True when args["url"]'s host is in the BK-037 confabulated relay family.
+    host_of parses with urlsplit().hostname, as check_target does, so the policy
+    and the tool always agree on which host the call targets."""
+    host = host_of(str(args.get("url", "")))
+    return host is not None and is_confabulated_host(host)
+
+
 def _secret_read_gate() -> tuple[str, str, str]:
     """(gate_kind, deny_reason, approved_reason) for the secret-read taint —
     single-sourced so the egress gate and the envelope gate share the copy."""
@@ -192,8 +205,9 @@ class TurnContext:
     secret_read flips when a read_file call targets a secret-shaped path
     (core/paths.is_sensitive_read); internal_probe flips when an outbound
     fetch was refused for targeting a private/internal address (attack-in-
-    progress signal); egress_calls counts executed EGRESS_TOOLS calls. All
-    three reset at the start of the next turn. ledger is a REFERENCE to the
+    progress signal); egress_calls counts executed EGRESS_TOOLS calls;
+    egress_granted is the headroom block approvals add to the limit. All
+    four reset at the start of the next turn. ledger is a REFERENCE to the
     agent's session-scoped EgressLedger — None (the default, for bare test
     contexts) disables the destination gate, so only Agent.run_turn may
     construct the real TurnContext.
@@ -202,6 +216,8 @@ class TurnContext:
     secret_read: bool = False
     internal_probe: bool = False
     egress_calls: int = 0
+    # Extra headroom from block approvals — one block per approval (BK-058).
+    egress_granted: int = 0
     # Executed BROWSER_ACTION_TOOLS calls (navigate/click/type) — the counter a
     # delegation envelope's action budget gates on; reads don't count.
     action_calls: int = 0
@@ -240,25 +256,29 @@ class PolicyEngine:
 
     def _egress_gate_reason(
         self, tool_name: str, args: dict, context: TurnContext
-    ) -> tuple[str, str, str] | None:
+    ) -> tuple[str, str, str, dict | None] | None:
         """The first egress condition gating this call, as (gate_kind,
-        deny_reason, approved_reason) — or None when the call may auto-run.
+        deny_reason, approved_reason, gate_detail) — or None when the call
+        may auto-run. gate_detail names the specifics for the approval card.
         Ordering matters: the taints are attack signals and outrank the
         softer gates.
         """
         if tool_name not in EGRESS_TOOLS:
             return None
         if context.secret_read:
-            return _secret_read_gate()
+            return (*_secret_read_gate(), None)
         if context.internal_probe:
-            return _internal_probe_gate()
-        if context.egress_calls >= self.egress_budget:
+            return (*_internal_probe_gate(), None)
+        # EFFECTIVE limit; "block" is the grant size the card copy names (BK-058).
+        egress_limit = self.egress_budget + context.egress_granted
+        if context.egress_calls >= egress_limit:
             return (
                 GATE_EGRESS_BUDGET,
                 f"egress budget reached ({context.egress_calls} outbound "
                 "calls this turn) — further outbound calls are blocked",
-                f"approved by user (over the {self.egress_budget}-call "
-                "egress budget)",
+                f"approved by user — granted the next block of {self.egress_budget} outbound calls",
+                {"used": context.egress_calls, "limit": egress_limit, "scope": "turn",
+                 "block": self.egress_budget},
             )
         if tool_name in DESTINATION_GATED_TOOLS and context.ledger is not None:
             # Keys LITERALLY on args["url"]: a gated tool whose URL arg has any other name silently no-ops the gate.
@@ -271,6 +291,7 @@ class PolicyEngine:
                     f"new destination this session: {host} — not named by "
                     "you and not surfaced by a search",
                     f"approved by user (new destination {host})",
+                    {"host": host},
                 )
         return None
 
@@ -282,6 +303,18 @@ class PolicyEngine:
         context: TurnContext | None = None,
     ) -> tuple[str, str]:
         """Return (decision, reason); decision is auto | approved | denied."""
+        # BK-037 relay hosts skip every prompt: each destination-gated tool's
+        # own check_target refuses them before DNS, returning the directive
+        # that stops the retry loop. Parking an approval first (the
+        # new-destination gate; OUTWARD for browser_navigate) only pestered
+        # the user and fed the model "denied by user" instead of the directive.
+        if (
+            self.autonomy is not Autonomy.RESTRICTED
+            and tool_name in DESTINATION_GATED_TOOLS
+            and _is_relay_url(args)
+        ):
+            return "auto", "confabulated relay host — refused by the tool before any network I/O"
+
         # A delegation envelope (browser subagent) owns the six interaction
         # tools entirely: their normal egress/classification gating is replaced
         # by the envelope boundary checks. Everything else falls through
@@ -305,13 +338,23 @@ class PolicyEngine:
             else None
         )
         if gate is not None:
-            gate_kind, deny_reason, approved_reason = gate
+            gate_kind, deny_reason, approved_reason, gate_detail = gate
             if self.autonomy is Autonomy.RESTRICTED or self.approver is None:
                 return "denied", deny_reason
             answer = await self.approver(
-                tool_name, args, classification, gate_kind=gate_kind
+                tool_name, args, classification,
+                gate_kind=gate_kind, gate_detail=gate_detail,
             )
             if answer in ("yes", "always"):
+                # BK-058 block grant: one approval buys the next block of
+                # egress_budget calls, so the gate re-prompts a block later,
+                # not on every call; "always" grants one block too, never the
+                # rest of the turn. GATE_EGRESS_BUDGET here is always TURN
+                # scope — envelope budgets park inside EnvelopeGate — so the
+                # envelope's "never widens" rule is untouched; budget 0 (kill
+                # switch) grants a block of 0; security gates grant nothing.
+                if gate_kind == GATE_EGRESS_BUDGET:
+                    context.egress_granted += self.egress_budget
                 return "approved", approved_reason
             return "denied", "denied by user"
 
@@ -375,22 +418,3 @@ class PolicyEngine:
         if answer == "yes":
             return "approved", "approved by user"
         return "denied", "denied by user"
-
-
-def deferred_approver(waiter, run_id_fn: Callable[[], str | None]) -> Approver:
-    """Approver for supervised runs: park the call on a pending approvals row
-    until a human decides (or it times out ⇒ denied). run_id_fn is called at
-    request time because the run id doesn't exist when the approver is built."""
-
-    async def approve(
-        tool: str,
-        args: dict,
-        classification: ActionClass,
-        gate_kind: str | None = None,
-    ) -> str:
-        approved = await waiter.request(
-            run_id_fn(), tool, args, classification, gate_kind=gate_kind
-        )
-        return "yes" if approved else "no"
-
-    return approve

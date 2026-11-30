@@ -19,13 +19,15 @@ from .core.policy import DEFAULT_EGRESS_BUDGET, Approver, Autonomy, PolicyEngine
 from .core.registry import ToolRegistry
 from .memory import MemoryExtractor, MemoryStore, OllamaEmbedder
 from .providers.anthropic_provider import (
-    DEFAULT_LOCAL_MODEL,
     DEFAULT_MODEL,
-    EFFORTS,
+    LOCAL_ANSWER_HEADROOM,
     AnthropicProvider,
 )
+from .providers.efforts import area_efforts, thinking_budget  # area_efforts: re-exported
 from .providers.apple_fm import AppleFMProvider
 from .providers.base import LLMProvider
+from .providers.server_utility import ServerUtility
+from .local_lane import local_model, utility_provider  # re-exported for agentd
 from .store import Database
 from .store.approvals import ApprovalStore
 from .store.audit import AllowlistStore, AuditStore
@@ -33,6 +35,7 @@ from .store.client_config import ClientConfigStore
 from .store.runs import RunStore
 from .store.triggers import TriggerStore
 from .tools.base import Tool
+from .tools.calculator import CalculatorTool
 from .tools.calibration import CalibrationReportTool
 from .tools.files import CopyFileTool, EditFileTool, ListFilesTool, ReadFileTool
 from .tools.memory_tools import memory_tools
@@ -57,34 +60,39 @@ from .tools.web_search import WebSearchTool
 from .tools.weather import WeatherTool
 from .tools.documents import ReadDocumentTool
 from .tools.maps import maps_tools
-
-
 from .prompt import system_prompt, user_name
 
-
-# Pre-2026-09-28 HARNESS_EFFORT values (the cloud API's own vocabulary) that
-# the four-level picker no longer has. Mapped, not fatal: a stale .env must not
-# stop the daemon (the local template treats these as the top of the range).
-_LEGACY_EFFORTS = {"high": "xhigh", "max": "xhigh"}
 
 # The opt-in Sonnet chat option is pinned to this effort — one dropdown entry,
 # not a model x effort matrix.
 CHAT_SONNET_EFFORT = "medium"
 
+# Sonnet 5's output cap (claude-api skill, 2026-11-24: 128K, streaming — the
+# provider always streams); clamps the shared figure if the budget outgrows it.
+SONNET_MAX_OUTPUT_TOKENS = 128_000
 
-def _env_effort() -> str:
-    """HARNESS_EFFORT, with legacy values folded into the current vocabulary
-    (stderr note) — unknown values still reach the provider's ValueError."""
-    effort = os.environ.get("HARNESS_EFFORT", "medium")
-    mapped = _LEGACY_EFFORTS.get(effort)
-    if mapped is not None:
-        print(
-            f"HARNESS_EFFORT={effort} is no longer a level — using {mapped} "
-            f"(levels: {', '.join(EFFORTS)})",
-            file=sys.stderr,
-        )
-        return mapped
-    return effort
+# Retired 2026-11-24: the effort knobs for effort.json (areas /
+# thinking_budget), HARNESS_APPLE_FM for HARNESS_UTILITY. A stale .env must not
+# stop the daemon: one stderr warning each per process, never fatal.
+_RETIRED_ENV = {
+    "HARNESS_EFFORT": "set it in effort.json",
+    "HARNESS_MAX_TOKENS": "set it in effort.json",
+    "HARNESS_APPLE_FM": "use HARNESS_UTILITY=server|apple",
+}
+_warned_retired: set[str] = set()
+
+
+def _warn_retired_env() -> None:
+    for name, hint in _RETIRED_ENV.items():
+        if name in os.environ and name not in _warned_retired:
+            _warned_retired.add(name)
+            print(f"{name} is retired — ignored; {hint}", file=sys.stderr)
+
+
+def local_max_tokens() -> int:
+    """thinking_budget + the answer reserve: _local_effort_params caps thinking
+    at max_tokens - headroom, i.e. exactly effort.json's thinking_budget."""
+    return thinking_budget() + LOCAL_ANSWER_HEADROOM
 
 
 def _tool_groups_enabled() -> bool:
@@ -109,50 +117,39 @@ def _tool_groups_enabled() -> bool:
 # The summary band's top (context.py clamps the target into
 # [SUMMARY_BAND_MIN, SUMMARY_BAND_MAX]) and the compaction summarizer's
 # GUARANTEED think space (Step 4, think-on-low): max_tokens = text + think,
-# both guaranteed — _local_effort_params caps thinking at
-# max_tokens - answer_headroom, and compaction passes the band as headroom.
+# both guaranteed — the band is headroom and think is capped under it.
 COMPACTION_THINKING_TOKENS = 10_000
 COMPACTION_MAX_TOKENS = SUMMARY_BAND_MAX + COMPACTION_THINKING_TOKENS
 
 
 def _providers(
     lane: str = "chat",
-) -> tuple[AnthropicProvider, LLMProvider, LLMProvider | None, str]:
+) -> tuple[
+    AnthropicProvider, ServerUtility | AppleFMProvider, LLMProvider | None, str
+]:
     """The main (thinking) provider plus the two utility tiers: the small one
-    (triage-sized jobs: titles, extraction) and the big one (compaction — the
-    only utility job that reads more than the Apple model's context window).
-    A None big tier means compaction degrades to its elision note (traced).
-
-    Everything is local, always: the main provider is the llama.cpp fork's
-    Anthropic-compatible /v1/messages (HARNESS_LOCAL_MODEL), the small tier is
-    the on-device Apple Foundation Model, and compaction rides the local server
-    too — its persisted checkpoint freezes the prefix, so it costs ONE cold
-    prefill per budget crossing, not per turn (decision 2026-10-22).
-    No API key needed. The one remaining Anthropic-API path is the opt-in
-    Sonnet chat option (sonnet_chat_provider) — never utility, never
-    background runs. ``lane`` is the llama server's chat window lane: both
-    local providers (main + compaction) ride it — the default "chat" for every
-    app run, background ones too (2026-10-25); "code" stays an unused option.
-    Side calls stay OFF the -np 1 server (they'd evict the chat's prefix)."""
-    max_tokens = int(os.environ.get("HARNESS_MAX_TOKENS", "16000"))
-    # Effort defaults to medium as the cost/quality middle ground; per-turn
-    # overrides (the web UI picker) ride run_turn(effort=). max_tokens caps
-    # thinking + text per API call.
-    effort = _env_effort()
-    local_url = os.environ.get("HARNESS_LOCAL_URL")
-    if not local_url:
-        sys.exit(
-            "HARNESS_LOCAL_URL is not set — the harness runs fully local. "
-            "Point it at your Anthropic-compatible llama.cpp server, e.g. "
-            "HARNESS_LOCAL_URL=http://127.0.0.1:8080 in .env "
-            "(docs/macos-host.md has the Mac mini setup)."
-        )
-    model = os.environ.get("HARNESS_LOCAL_MODEL", DEFAULT_LOCAL_MODEL)
+    (memory extraction here; utility_provider() picks its backend) and the big
+    one (compaction). A None big tier means compaction degrades to its elision
+    note (traced). Everything is local: the main provider is the served local
+    model (whatever /v1/models reports — see resolve_local_model), the small
+    tier is the llama server's utility lane by default (HARNESS_UTILITY=apple:
+    the on-device Apple Foundation Model), and compaction rides the local
+    server's window lane — its persisted checkpoint freezes the prefix, so it
+    costs ONE cold prefill per budget crossing, not per turn (decision
+    2026-10-22). No API key needed (the one cloud path is the opt-in Sonnet
+    chat option). ``lane`` is the llama server's window lane ("code" stays an
+    unused option)."""
+    # Validate effort.json up front: a bad config stops agentd at startup.
+    areas = area_efforts()
+    max_tokens = local_max_tokens()
+    _warn_retired_env()
+    model = local_model()  # exits with guidance when HARNESS_LOCAL_URL is unset
+    local_url = os.environ["HARNESS_LOCAL_URL"]
     provider = AnthropicProvider(
         api_key="local",
         model=model,
         max_tokens=max_tokens,
-        effort=effort,
+        # NO default effort: every turn names its area via run_turn(effort=).
         base_url=local_url,
         lane=lane,
     )
@@ -160,12 +157,12 @@ def _providers(
         api_key="local",
         model=model,
         max_tokens=COMPACTION_MAX_TOKENS,
-        effort="low",
+        effort=areas["compaction"],
         answer_headroom=SUMMARY_BAND_MAX,
         base_url=local_url,
         lane=lane,
     )
-    return provider, AppleFMProvider(), compaction, model
+    return provider, utility_provider(model), compaction, model
 
 
 def sonnet_available() -> bool:
@@ -188,7 +185,7 @@ def sonnet_chat_provider() -> AnthropicProvider:
     return AnthropicProvider(
         api_key=api_key,
         model=DEFAULT_MODEL,
-        max_tokens=int(os.environ.get("HARNESS_MAX_TOKENS", "16000")),
+        max_tokens=min(local_max_tokens(), SONNET_MAX_OUTPUT_TOKENS),
         thinking="adaptive",
         effort=CHAT_SONNET_EFFORT,
     )
@@ -245,6 +242,7 @@ def _register_tools(
     # importable in harness.tools so the structural policy scans still see them.
     # Never reintroduce `claude --chrome` as a second lane.
     registry.register(WeatherTool())
+    registry.register(CalculatorTool())
     brave_key = os.environ.get("BRAVE_SEARCH_API_KEY")
     if brave_key:
         registry.register(WebSearchTool(brave_key))

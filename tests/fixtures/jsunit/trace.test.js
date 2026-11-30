@@ -16,7 +16,7 @@
    rendered line. */
 
 import { test, check, eq } from "./runner.js";
-import { renderEntry, createCapture } from "./trace.js";
+import { renderEntry, createCapture, copyPayload } from "./trace.js";
 
 // One fixed epoch base (2024-10-27T04:53:20.000Z) — any local day works.
 const T0 = 1730000000000;
@@ -239,4 +239,28 @@ test("capture: text() accumulates across pushes (a wiped <pre> refills from the 
     cap.text().startsWith(first) && linesOf(cap).length === 2, cap.text().replace(/\n/g, " ⏎ "));
   check("capture: the text ends with a newline (the <pre> body shape)",
     cap.text().endsWith("\n"));
+});
+
+// ── the Copy button's clipboard payload (trace_copy.js builds the header) ──
+
+test("copyPayload: correlation header then the capture text verbatim", () => {
+  const cap = createCapture();
+  cap.push([["startThinking", { hadPrev: false }, null, T0]]);
+  const out = copyPayload(
+    { copied: "2026-11-20T07:31:02.123Z", session: "cff0a0a44d5e", run: "88d262030dbb" },
+    cap.text()
+  );
+  eq("copyPayload: the two header lines lead, then the body byte-for-byte",
+    out,
+    "# sidekick debug trace copied 2026-11-20T07:31:02.123Z\n" +
+    "# session cff0a0a44d5e run 88d262030dbb\n" + cap.text());
+});
+
+test("copyPayload: missing meta and empty body degrade to dashes, never throw", () => {
+  eq("copyPayload: null meta renders dash placeholders and no body",
+    copyPayload(null, ""),
+    "# sidekick debug trace copied -\n# session - run -\n");
+  eq("copyPayload: a partial meta fills only what it has",
+    copyPayload({ copied: "X" }, "L\n"),
+    "# sidekick debug trace copied X\n# session - run -\nL\n");
 });

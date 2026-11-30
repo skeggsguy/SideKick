@@ -330,6 +330,7 @@ async def test_provider_reads_attachment_files_on_both_lanes(tmp_path, lane):
             api_key="local",
             model="qwen3.8-flash-next",
             base_url="http://127.0.0.1:8080",
+            effort="medium",  # the local lane has no default effort
         )
         if lane == "local"
         else AnthropicProvider(

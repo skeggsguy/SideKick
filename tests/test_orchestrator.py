@@ -6,13 +6,26 @@ import asyncio
 
 import pytest
 
+from harness.core.agent import Agent
 from harness.core.approvals import ApprovalWaiter
-from harness.core.events import ApprovalDecision, CronFired, EventBus, WatchHit
+from harness.core.events import (
+    ApprovalDecision, CronFired, EventBus, UserMessage, WatchHit,
+)
 from harness.core.orchestrator import Orchestrator
-from harness.core.policy import Autonomy
+from harness.core.policy import ActionClass, Autonomy
+from harness.core.registry import ToolRegistry
+from harness.core.types import LLMResponse, ToolCall
 from harness.store.approvals import ApprovalStore
+from harness.store.audit import AuditStore
+from harness.store.runs import RunStore
 from harness.store.sessions import SessionStore
 from conftest import gotcha
+from test_agent_loop import ScriptedProvider
+from test_stop_stuck_tool import AllowAll, StuckTool
+
+
+# Distinct per area, so a run picking the wrong area's level shows up.
+AREA_EFFORTS = {"chat": "high", "cron": "max", "watch": "medium"}
 
 
 class FakeAgent:
@@ -68,6 +81,7 @@ def make_orchestrator(db, log, on_complete=None, on_event=None, agent=None, **kw
         sessions=SessionStore(db),
         agent_factory=factory,
         waiter=ApprovalWaiter(ApprovalStore(db)),
+        efforts=AREA_EFFORTS,
         on_run_complete=on_complete,
         on_run_event=on_event,
     )
@@ -94,6 +108,34 @@ async def test_cron_event_runs_playbook_supervised(db):
     assert run["playbook"] == "morning_briefing"
     # Scheduled runs never fire a completion push — jobs alert via notify.
     assert completed == []
+
+
+@pytest.mark.parametrize("event,area", [
+    (CronFired(trigger_id="t1", playbook="p"), "cron"),
+    (WatchHit(watcher="gmail", payload={"subject": "hi"}), "watch"),
+    (UserMessage(text="hello", channel="web"), "chat"),
+])
+async def test_every_run_names_its_areas_effort(db, event, area):
+    """No catch-all default: each run kind passes ITS area's level (effort.json
+    → areas, handed in by agentd) to run_turn — the local provider raises on a
+    turn with none. AREA_EFFORTS differs per area, so a crossed wire fails."""
+    log = []
+    orchestrator, _ = make_orchestrator(db, log)
+    await orchestrator.handle(event)
+    await orchestrator.drain()
+    (run,) = log
+    assert run["effort"] == AREA_EFFORTS[area], (
+        f"a {area} run must pass effort=efforts[{area!r}] to run_turn"
+    )
+
+
+@pytest.mark.parametrize("missing", ["cron", "watch", "chat"])
+def test_orchestrator_refuses_an_area_without_a_level(db, missing):
+    """efforts is required and complete: a missing area fails at construction
+    (agentd startup), not as a provider ValueError mid-run."""
+    efforts = {a: lvl for a, lvl in AREA_EFFORTS.items() if a != missing}
+    with pytest.raises(ValueError, match=f"no {missing!r} level"):
+        Orchestrator(EventBus(), SessionStore(db), lambda _a: None, None, efforts)
 
 
 async def test_inline_reminder_prompt_used_verbatim(db):
@@ -357,7 +399,10 @@ async def test_background_run_owns_its_session_while_running(db, event, mode):
     """The 2026-10-25 collision: a chat resumed a session a cron run was still
     writing (two Session objects, two _next_idx counters → UNIQUE failure).
     The run's session id is in background_sessions for the whole turn — that
-    set is what the chat route's 409 reads — and leaves it on return/raise."""
+    set is what the chat route's 409 reads — and leaves it on return/raise.
+    BK-057: so does its stop handle, on the SAME finally — a run that RETURNS
+    or RAISES must not leave the registry holding a dead task, or Stop's
+    registry lookup leaks an entry per scheduled run."""
     orchestrator, probe = _probe_orchestrator(db, mode)
     await orchestrator.handle(event)
     await orchestrator.drain()
@@ -365,6 +410,12 @@ async def test_background_run_owns_its_session_while_running(db, event, mode):
     assert probe.owned_during_turn is True
     assert probe.session_id not in orchestrator.background_sessions
     assert orchestrator.background_sessions == set()
+    assert orchestrator.background_runs == {}, gotcha(
+        "bg-stop-registry",
+        "background_runs is popped in the run's finally beside "
+        "background_sessions.discard — a return/raise path that skips it "
+        "leaks a BackgroundRun per run (BK-057)",
+    )
 
 
 async def test_cancelled_background_run_releases_its_session_silently(db):
@@ -499,6 +550,7 @@ async def test_bg_run_reports_model_wait_status_and_tool_start(db):
         bus=EventBus(), sessions=SessionStore(db),
         agent_factory=lambda _a: agent,
         waiter=ApprovalWaiter(ApprovalStore(db)),
+        efforts=AREA_EFFORTS,
         on_run_event=events.append,
         slot_watcher=lambda emit: SlotWatcher(fetch, emit, interval=0.01),
     )
@@ -513,3 +565,181 @@ async def test_bg_run_reports_model_wait_status_and_tool_start(db):
     assert {e["session_id"] for e in events} == {sid}
     await asyncio.sleep(0.05)  # the watcher was cancelled with the run
     assert kinds == [e["type"] for e in events]
+
+
+# -- user Stop for a background run (BK-057) ----------------------------------
+
+
+class StopSurfaceAgent:
+    """Background-run stand-in with the real Agent's stop surface:
+    request_stop() mirrors Agent.request_stop (False + defer flag while a
+    tool executes, True = cancel-safe otherwise); run_turn parks until the
+    task is cancelled."""
+
+    def __init__(self, tool_running: bool = False) -> None:
+        self.tool_running = tool_running
+        self.stop_requested = False
+        self.started = asyncio.Event()
+        self.session_id: str | None = None
+
+    def request_stop(self) -> bool:
+        if self.tool_running:
+            self.stop_requested = True
+            return False
+        return True
+
+    async def run_turn(self, session, user_input, **kwargs):
+        self.session_id = session.id
+        self.started.set()
+        await asyncio.Event().wait()  # live until Stop or shutdown cancels it
+
+
+@pytest.mark.parametrize("event", [_CRON, _WATCH], ids=["cron", "watch"])
+async def test_stop_background_cancels_a_live_run_and_frees_everything(db, event):
+    """Stop mid-bg-run: request_stop() True → the task is cancelled, the run
+    unwinds through run_turn's CancelledError arm, run_done is the LAST
+    event, and both registries release (background_sessions frees the 409
+    guard, background_runs frees the stop route). No failure push —
+    CancelledError is not a failure."""
+    events, completed = [], []
+
+    async def on_complete(*args):
+        completed.append(args)
+
+    agent = StopSurfaceAgent()
+    orchestrator, _ = make_orchestrator(
+        db, [], on_complete, on_event=events.append, agent=agent
+    )
+    await orchestrator.handle(event)
+    await asyncio.wait_for(agent.started.wait(), timeout=2)
+    sid = agent.session_id
+    assert sid in orchestrator.background_runs, gotcha(
+        "bg-stop-registry",
+        "a live bg run must register a stop handle beside background_sessions — "
+        "POST /api/chat/{sid}/stop reaches the task through it (BK-057)",
+    )
+    assert orchestrator.stop_background(sid) is True  # cancel-now
+    await asyncio.wait_for(orchestrator.drain(), timeout=2)
+
+    assert events[-1]["type"] == "run_done"  # last event: the UI hands back
+    assert orchestrator.background_sessions == set()
+    assert orchestrator.background_runs == {}
+    assert completed == []
+    # Nothing live anymore → False (the route's 404 signal), for the ended
+    # run's own id and for one that never existed.
+    assert orchestrator.stop_background(sid) is False
+    assert orchestrator.stop_background("no-such-session") is False
+
+
+async def test_stop_background_defers_without_cancelling(db):
+    """A tool executing → request_stop() False: stop_background must NOT
+    touch the task — a cancel there strands the side effect without its
+    history or audit row. It sets the flag the loop checks after add_step
+    (the real-Agent test below pins the end of that path)."""
+    agent = StopSurfaceAgent(tool_running=True)
+    orchestrator, _ = make_orchestrator(db, [], agent=agent)
+    await orchestrator.handle(_CRON)
+    await asyncio.wait_for(agent.started.wait(), timeout=2)
+    sid = agent.session_id
+    assert orchestrator.stop_background(sid) is False  # deferred
+    await asyncio.sleep(0.05)
+    assert not orchestrator.background_runs[sid].task.done()  # NOT cancelled
+    assert agent.stop_requested is True  # the deferred flag is set
+    orchestrator.cancel_inflight()  # cleanup: this fake parks forever
+    await asyncio.wait_for(orchestrator.drain(), timeout=2)
+    assert orchestrator.background_runs == {}
+
+
+class HangingModelProvider(ScriptedProvider):
+    """chat() parks mid-model-call on a gate that is never opened — the run
+    is live with NO tool executing, so request_stop() says cancel-immediately
+    and task.cancel() lands inside the provider call (BK-057's Stop case)."""
+
+    def __init__(self) -> None:
+        super().__init__([LLMResponse(text="done")])
+        self.gate = asyncio.Event()
+
+    async def chat(self, system, messages, tools, on_text_delta=None, **kw):
+        self.calls += 1
+        await self.gate.wait()
+        return LLMResponse(text="done")
+
+
+async def test_stopped_background_run_marks_its_runs_row_cancelled(db):
+    """Honest terminal state through the REAL code path: a real Agent inside
+    the orchestrator's run — RunStore.start opens the row inside run_turn and
+    run_turn's except-CancelledError arm finishes it as `cancelled` (BK-014's
+    orphans). A fake agent bypasses RunStore.start entirely — pinning the
+    row with one would pin nothing (the step-1 probe's fakes do exactly
+    that)."""
+    runs = RunStore(db)
+    provider = HangingModelProvider()
+    agent = Agent(
+        provider=provider, registry=ToolRegistry(), system_prompt="test",
+        policy=AllowAll(), run_store=runs, audit=AuditStore(db),
+    )
+    events = []
+    orchestrator, _ = make_orchestrator(db, [], on_event=events.append, agent=agent)
+    await orchestrator.handle(_CRON)
+    for _ in range(200):
+        await asyncio.sleep(0.01)
+        if orchestrator.background_runs:
+            break
+    (sid,) = orchestrator.background_runs
+
+    assert orchestrator.stop_background(sid) is True
+    await asyncio.wait_for(orchestrator.drain(), timeout=2)
+
+    assert (await runs.get(agent.last_run["run_id"]))["status"] == "cancelled"
+    assert events[-1]["type"] == "run_done"
+    assert orchestrator.background_sessions == set()
+    assert orchestrator.background_runs == {}
+
+
+async def test_deferred_background_stop_ends_after_the_step_persists(db):
+    """Real Agent + a tool that never returns (test_stop_stuck_tool's shape)
+    driven through the orchestrator's background run: stop_background defers
+    (False, no task.cancel()), the run ends only after the tool returns and
+    add_step persists tool_use+result — history and audit intact — and then
+    the loop raises CancelledError itself: runs row cancelled, run_done last,
+    registries freed."""
+    gate = asyncio.Event()
+    tool = StuckTool(gate, ActionClass.MUTATING_LOCAL)
+    runs = RunStore(db)
+    registry = ToolRegistry()
+    registry.register(tool)
+    provider = ScriptedProvider([
+        LLMResponse(text="", tool_calls=[ToolCall(id="t0", name="stuck", arguments={})]),
+        LLMResponse(text="after"),  # never reached — the loop unwinds first
+    ])
+    agent = Agent(
+        provider=provider, registry=registry, system_prompt="test",
+        policy=AllowAll(), run_store=runs, audit=AuditStore(db),
+    )
+    events = []
+    orchestrator, _ = make_orchestrator(db, [], on_event=events.append, agent=agent)
+    await orchestrator.handle(_CRON)
+    for _ in range(200):
+        await asyncio.sleep(0.01)
+        if agent._tool_executing:
+            break
+    assert agent._tool_executing
+    (sid,) = orchestrator.background_runs
+
+    assert orchestrator.stop_background(sid) is False  # deferred
+    task = orchestrator.background_runs[sid].task
+    assert not task.done()  # stop_background did NOT cancel: the gate is shut
+    gate.set()  # the tool finishes inside the grace: its result is kept
+    await asyncio.wait_for(orchestrator.drain(), timeout=2)
+
+    assert provider.calls == 1  # no model call after the Stop
+    msgs = await SessionStore(db).load_messages(sid)
+    assert [m.role for m in msgs] == ["user", "assistant", "tool"]
+    result = msgs[2].tool_results[0]
+    assert (result.content, result.is_error) == ("done", False)
+    cur = await db.conn.execute("SELECT tool FROM audit_log ORDER BY id")
+    assert [r[0] for r in await cur.fetchall()] == ["stuck"]  # audited
+    assert (await runs.get(agent.last_run["run_id"]))["status"] == "cancelled"
+    assert events[-1]["type"] == "run_done"
+    assert orchestrator.background_sessions == set()
+    assert orchestrator.background_runs == {}

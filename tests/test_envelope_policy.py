@@ -37,17 +37,21 @@ from harness.store.audit import AllowlistStore
 
 def approver_returning(answer: str):
     calls: list[tuple[str, dict, ActionClass, str | None]] = []
+    details: list[dict | None] = []
 
     async def approve(
         tool: str,
         args: dict,
         classification: ActionClass,
         gate_kind: str | None = None,
+        gate_detail: dict | None = None,
     ) -> str:
         calls.append((tool, args, classification, gate_kind))
+        details.append(gate_detail)
         return answer
 
     approve.calls = calls
+    approve.details = details
     return approve
 
 

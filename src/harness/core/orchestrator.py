@@ -15,8 +15,9 @@ from __future__ import annotations
 import asyncio
 import sys
 import traceback
+from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Awaitable, Callable, Optional
+from typing import Any, Awaitable, Callable, Mapping, Optional
 
 from .. import playbooks
 from ..store.sessions import SessionStore
@@ -28,6 +29,10 @@ from .session import Session
 from .tool_dispatch import CARD_DIGEST_CHARS
 
 MAX_CONCURRENT_RUNS = 2
+
+# The areas whose turns the orchestrator starts, each run at its own level
+# (effort.json → areas; agentd passes them in — core stays config-free).
+RUN_AREAS = ("cron", "watch", "chat")
 
 # Which playbook handles hits from each watcher.
 WATCH_PLAYBOOKS = {"gmail": "email_triage"}
@@ -50,6 +55,33 @@ OnRunEvent = Callable[[dict], None]
 SlotWatcherFactory = Callable[[OnRunEvent], Any]
 
 
+@dataclass
+class BackgroundRun:
+    """A live background run's stop handle: the spawned run task plus its
+    agent, registered in Orchestrator.background_runs for the turn's duration
+    and shared with the Gateway by reference (agentd). A bg run enters
+    neither active_chats nor chat_runs, so this registry is the way
+    POST /api/chat/{id}/stop reaches it (BK-057)."""
+
+    task: asyncio.Task
+    agent: Agent
+
+    def stop(self) -> bool:
+        """User Stop, mirroring the chat stop's semantics exactly (see the
+        route's docstring): request_stop() True → cancel the task now (mid-
+        model-stream a cancel just closes the provider request, freeing the
+        model slot); False → a tool is EXECUTING, so defer — the loop raises
+        CancelledError itself once add_step persists the step (no stranded
+        side effect or audit row). False also when the run is already gone
+        (nothing live to stop). No new cancel semantics."""
+        if self.task.done():
+            return False
+        if self.agent.request_stop():
+            self.task.cancel()
+            return True
+        return False
+
+
 class Orchestrator:
     def __init__(
         self,
@@ -57,10 +89,20 @@ class Orchestrator:
         sessions: SessionStore,
         agent_factory: AgentFactory,
         waiter: ApprovalWaiter,
+        efforts: Mapping[str, str],
         on_run_complete: Optional[OnRunComplete] = None,
         on_run_event: Optional[OnRunEvent] = None,
         slot_watcher: Optional[SlotWatcherFactory] = None,
     ) -> None:
+        # Required, no fallback: a run whose area has no level must not start
+        # at a default nobody chose (the provider would raise mid-run anyway).
+        missing = [a for a in RUN_AREAS if a not in efforts]
+        if missing:
+            raise ValueError(
+                f"Orchestrator efforts has no {missing[0]!r} level — pass every "
+                f"area ({', '.join(RUN_AREAS)}), e.g. efforts.area_efforts()"
+            )
+        self.efforts = dict(efforts)
         self.bus = bus
         self.sessions = sessions
         self.agent_factory = agent_factory
@@ -77,6 +119,12 @@ class Orchestrator:
         #: messages.idx (the 2026-10-25 background run died that way). Chat
         #: runs never register here; they have gw.active_chats.
         self.background_sessions: set[str] = set()
+        #: Stop handles for live cron/watcher runs (session id →
+        #: BackgroundRun), written and removed beside background_sessions and
+        #: shared with the Gateway the same way (by reference, agentd): a bg
+        #: run enters neither active_chats nor chat_runs, so this is how
+        #: POST /api/chat/{id}/stop reaches the task and its agent (BK-057).
+        self.background_runs: dict[str, BackgroundRun] = {}
 
     async def run(self) -> None:
         """The daemon's event loop task."""
@@ -121,6 +169,9 @@ class Orchestrator:
             )
             # No await since Session.create: nothing can have seen the id yet.
             self.background_sessions.add(session.id)
+            self.background_runs[session.id] = BackgroundRun(
+                task=asyncio.current_task(), agent=agent
+            )
             text = None
             try:
                 text = await agent.run_turn(
@@ -130,12 +181,14 @@ class Orchestrator:
                     channel=event.channel,
                     playbook=pb.name,
                     tool_profile=job.tools,
+                    effort=self.efforts["cron"],
                 )
             except Exception as e:
                 await self._notify_failure(title, e, event.channel, session.id)
                 raise
             finally:
                 self.background_sessions.discard(session.id)
+                self.background_runs.pop(session.id, None)
                 end_live(text)
             # No completion push for scheduled runs — jobs alert via notify.
 
@@ -155,6 +208,9 @@ class Orchestrator:
             agent = self.agent_factory(Autonomy.SUPERVISED)
             end_live = self._wire_live(agent, session.id, title, f"watch:{event.watcher}")
             self.background_sessions.add(session.id)
+            self.background_runs[session.id] = BackgroundRun(
+                task=asyncio.current_task(), agent=agent
+            )
             text = None
             try:
                 text = await agent.run_turn(
@@ -165,12 +221,14 @@ class Orchestrator:
                     channel="web",
                     playbook=pb.name,
                     tool_profile=pb.tools,
+                    effort=self.efforts["watch"],
                 )
             except Exception as e:
                 await self._notify_failure(title, e, "web", session.id)
                 raise
             finally:
                 self.background_sessions.discard(session.id)
+                self.background_runs.pop(session.id, None)
                 end_live(text)
             await self._notify(title, text, "web", session.id)
 
@@ -184,7 +242,8 @@ class Orchestrator:
                 session = await Session.create(self.sessions, channel=event.channel)
             agent = self.agent_factory(Autonomy.INTERACTIVE)
             await agent.run_turn(
-                session, event.text, trigger="user", channel=event.channel
+                session, event.text, trigger="user", channel=event.channel,
+                effort=self.efforts["chat"],
             )
 
     def _wire_live(
@@ -282,6 +341,8 @@ class Orchestrator:
 
         def _done(t: asyncio.Task) -> None:
             self._tasks.discard(t)
+            # cancelled() is True for a task that raised CancelledError ITSELF — which is how a deferred
+            # Stop unwinds — so a user-stopped bg run never trips this printer (BK-057; verified on this venv).
             if not t.cancelled() and t.exception() is not None:
                 print(
                     f"[orchestrator] run failed ({context}):",
@@ -291,6 +352,17 @@ class Orchestrator:
 
         task.add_done_callback(_done)
         return task
+
+    def stop_background(self, session_id: str) -> bool:
+        """User Stop for the live background run on this session — the same
+        door the route uses (it reads the shared registry's handle directly).
+        Returns BackgroundRun.stop()'s bool: True = cancelled now, False =
+        deferred (tool executing, the loop unwinds itself) or nothing live
+        on this session."""
+        run = self.background_runs.get(session_id)
+        if run is None:
+            return False
+        return run.stop()
 
     def cancel_inflight(self) -> None:
         """Cancel every in-flight run (daemon shutdown)."""

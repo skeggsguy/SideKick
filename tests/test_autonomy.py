@@ -6,8 +6,8 @@ import asyncio
 
 import pytest
 
-from harness.core.approvals import ApprovalWaiter
-from harness.core.policy import ActionClass, Autonomy, PolicyEngine, deferred_approver
+from harness.core.approvals import ApprovalWaiter, deferred_approver
+from harness.core.policy import ActionClass, Autonomy, PolicyEngine
 from harness.store.approvals import ApprovalStore
 from harness.store.audit import AllowlistStore
 

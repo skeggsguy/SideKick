@@ -29,6 +29,30 @@ async def test_under_budget_is_untouched():
     assert len(session.messages) == 6
 
 
+def _history_of(tokens: int) -> list[Message]:
+    """A chat whose estimate_tokens is EXACTLY `tokens` (pads the last turn)."""
+    msgs = long_chat(70, chars=2400)
+    short = tokens - estimate_tokens(msgs)
+    assert short >= 0
+    msgs[-1] = Message(role="assistant", text=msgs[-1].text + "z" * (3 * short))
+    assert estimate_tokens(msgs) == tokens
+    return msgs
+
+
+async def test_compaction_triggers_past_130k_by_default():
+    """The default budget is 130k (decision 2026-11-24, option B): 130k of
+    history + ~6k system/tools + 54k output fits inkling's 200k slot. At
+    exactly 130k nothing happens; one token past it compacts."""
+    compactor = Compactor(summarizer=None)  # the defaults every agent gets
+    session = Session()
+    session.messages = _history_of(130_000)
+    assert await compactor.maybe_compact(session) is None
+    session.messages = _history_of(130_001)
+    info = await compactor.maybe_compact(session)
+    assert info is not None
+    assert estimate_tokens(session.messages) < 130_000
+
+
 async def test_compaction_summarizes_middle_and_keeps_opening_and_tail():
     summarizer = ScriptedProvider([LLMResponse(text=(
         "SUMMARY OF EARLIER: goals, decisions and their reasons, the exact "

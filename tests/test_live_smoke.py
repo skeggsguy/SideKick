@@ -29,7 +29,7 @@ from harness.composition import build_agent
 
 # The skip check reads .env WITHOUT loading it: this module is collected on
 # every offline run too, and a module-level load_dotenv() would leak the real
-# HARNESS_LOCAL_URL / HARNESS_EFFORT / HARNESS_MAX_TOKENS into every other
+# HARNESS_LOCAL_URL / HARNESS_LOCAL_MODEL / ANTHROPIC_API_KEY into every other
 # test's environment. The real load happens in the fixture below, which only
 # runs when a live test is selected.
 _ENV = {**dotenv_values(), **os.environ}

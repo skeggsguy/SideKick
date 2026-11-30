@@ -12,4 +12,7 @@ import "./observe.test.js"; // BK-034: Stop for a run another device started
 import "./senderstop.test.js"; // BK-036: the sender's own Stop survives a silent stream end
 import "./labels.test.js"; // BK-041: the activity row's words
 import "./stream_md.test.js"; // BK-028: the streaming markdown renderer (needs real marked + DOMPurify)
+import "./attach.test.js"; // BK-052: upload keep + retry + timeout (needs the suite.html composer scaffold)
+import "./codecopy.test.js"; // BK-056: the code-block Copy button (payload rule, clipboard paths, ack)
+import "./picker.test.js"; // effort-areas step 4: the effort picker (saved pick, else health's chat_effort)
 runAll();

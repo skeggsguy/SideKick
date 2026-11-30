@@ -26,6 +26,12 @@ Suites (README.md says what each row guards):
   stopanywhere  Stop on the observing device (BK-034)       — real gateway
   senderstop    the sender's Stop survives a quiet stream (BK-036) — real gateway
   orphan        <= 1 /api/events stream per page across sleep/wake (BK-032) — real gateway
+  bgstop        Stop ends a scheduled run (202, one run_done to each watching
+                page, row cancelled, session freed); Stop inside a tool defers
+                and lands the whole step (BK-057) — real gateway + orchestrator
+  multichat     three chats stream at once in one page: a 4th send 409s with
+                the cap copy, Stop ends only the on-screen chat, a new chat
+                reads Send while others stream (multi-chat-stop) — real gateway
 
 Flags (all optional):
   --only=SUITE[,SUITE]     run a subset (names above)
@@ -72,6 +78,8 @@ SUITES = {
     "stopanywhere": ("stopanywhere.py", ("webkit", "chromium"), 700),
     "senderstop": ("senderstop.py", ("webkit", "chromium"), 1000),
     "orphan": ("orphan.py", ("webkit", "chromium"), 700),
+    "bgstop": ("bgstop.py", ("webkit", "chromium"), 600),
+    "multichat": ("multichat.py", ("webkit", "chromium"), 1000),  # > its 900 s hang alarm
 }
 
 # Unique rows per suite on a BOTH-engine run, measured 2026-10-31 on the
@@ -85,6 +93,11 @@ MIN_ROWS = {
     "stopanywhere": 58, "senderstop": 96, "orphan": 38,
     "activity": 36,  # BK-041, 2026-11-01: 18 rows x webkit iphone + ipad
     "reopen": 16,  # BK-024, 2026-11-01: 8 rows x webkit iphone + ipad
+    "bgstop": 70,  # BK-057 step 4, 2026-11-21: 35 rows x webkit + chromium
+    # (baseline/stop/defer), every row PASS on the fixed tree — derived from
+    # that both-engine green run's unique rows, not from the line count
+    "multichat": 172,  # 24 + 19 natural-finish rows, x (iphone, ipad) x (webkit, chromium)
+    # x iphone + ipad, every row PASS — the unique rows of a both-engine green run
 }
 
 ROW_RE = re.compile(r"^(PASS|FAIL) (.*?)(?: \| .*)?$")

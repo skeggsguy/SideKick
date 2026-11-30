@@ -51,9 +51,8 @@ CHAT_HEARTBEAT_S = 15.0
 class ChatRequest(BaseModel):
     text: str
     session_id: str | None = None
-    # The web UI's effort picker (anthropic_provider.EFFORTS); None = the
-    # provider default (HARNESS_EFFORT). Anything else is a 422.
-    effort: Literal["off", "low", "medium", "xhigh"] | None = None
+    # The picker's level (EFFORTS; else 422). None = gw.chat_effort (areas.chat).
+    effort: Literal["low", "medium", "high", "max"] | None = None
     # The opt-in Sonnet chat option — the only non-local model anywhere.
     # Pinned to medium effort server-side; 422 without ANTHROPIC_API_KEY.
     model: Literal["sonnet"] | None = None
@@ -135,10 +134,10 @@ async def start_chat_run(
     created when the host has no key."""
     if model == "sonnet":
         if not gw.sonnet_available:
-            raise HTTPException(
-                422, "Sonnet is not available on this host (no API key)"
-            )
+            raise HTTPException(422, "Sonnet is not available on this host (no API key)")
         effort = None  # Sonnet is pinned to medium (the provider default)
+    elif effort is None:
+        effort = gw.chat_effort  # never None: the local lane has no default
     # One writer per session: a live chat turn OR a background run owns it.
     if (busy := gw.busy_reason(session_id)) is not None:
         raise HTTPException(409, busy)
@@ -156,6 +155,7 @@ async def start_chat_run(
     queue: asyncio.Queue[dict | None] = asyncio.Queue()
     ring = EventRing()
     attached = True
+    closed = False  # run() ended: nothing more may enter the queue
     # The run's id, captured at on_run_start and KEPT (Agent clears its own
     # once run_turn returns — a `title` event can legitimately arrive after
     # `stopped`). Events emitted before on_run_start carry run_id: None.
@@ -171,7 +171,7 @@ async def start_chat_run(
         # ring would go silently lossy exactly when backpressure hits.
         ev = ring.stamp(ev, run_id)
         phase.observe(ev)
-        if attached:
+        if attached and not closed:
             queue.put_nowait(ev)
         elif gw.broadcaster is not None:
             gw.broadcaster.publish({**ev, "session_id": session.id})
@@ -236,7 +236,7 @@ async def start_chat_run(
     # shared model slot. Sonnet turns skip it — their tokens never touch the
     # local server; model_wait fires on both.
     watcher = (
-        SlotWatcher(make_slots_fetch(gw.local_url), emit)
+        SlotWatcher(make_slots_fetch(gw.local_url), emit, claims=gw.slot_claims)
         if gw.local_url and model != "sonnet"
         else None
     )
@@ -263,20 +263,17 @@ async def start_chat_run(
     agent.on_compaction = lambda phase, info=None: emit(compaction_event(phase, info))
 
     def start_title(run_id: str | None) -> None:
-        """Kick off auto-naming as its own task, once. Normally fired from
-        on_run_start so the title lands WHILE the answer streams (the old
-        after-run_turn naming surfaced it seconds late behind memory
-        extraction); agents that never fire the hook (test fakes) start it
-        after run_turn instead. Awaiting it is shielded in run(), and the task
-        is deliberately never cancelled — a titled chat beats a stopped one
-        (a title event can legitimately arrive after `stopped`)."""
+        """Auto-name once, AFTER the first answer (on_answer_complete; run()'s finally
+        if none came): on the utility lane a title beside the first prefill shares
+        the GPU and slowed TTFT (2026-11-25: ~570 → ~410 tok/s). Never awaited (a late
+        title reaches the page via /api/events); never cancelled."""
         nonlocal title_task
         if not created or title_task is not None:
             return
 
         async def _name() -> str:
             title = None
-            # On-device Apple FM; it traces its own failures but must never
+            # The local utility backend; it traces its own failures but must never
             # take the chat stream with it.
             if gw.namer is not None:
                 try:
@@ -297,7 +294,6 @@ async def start_chat_run(
         # From here on every event this closure emits carries this run_id —
         # the number a resyncing client keys its last-seen `seq` against.
         run_id = new_run_id
-        start_title(new_run_id)
         if watcher is not None and watcher_task is None:
             watcher_task = asyncio.create_task(watcher.watch())
             watcher_task.add_done_callback(_surfaced("slot watcher"))
@@ -314,12 +310,14 @@ async def start_chat_run(
         # BEFORE run_turn's memory-extraction tail, not after.
         chat_run.answer_complete = True
         emit({"type": "turn_complete"})
+        start_title(run_id)
 
     agent.on_run_start = on_run_start
     agent.on_model_call = on_model_call
     agent.on_answer_complete = on_answer_complete
 
     async def run() -> None:
+        nonlocal closed
         try:
             text_out = await agent.run_turn(
                 session, text, trigger="user", channel="web", effort=effort,
@@ -331,10 +329,9 @@ async def start_chat_run(
                 emit({"type": "turn_complete"})
             if created and title_task is None:
                 start_title((agent.last_run or {}).get("run_id"))
-            # The title normally arrived long before this; the shield covers
-            # the naming tail (a disconnect mid-name still persists it).
-            title = await asyncio.shield(title_task) if title_task else None
-            emit({"type": "done", "text": text_out, "title": title})
+            # Never wait on naming (`done` frees the composer); _name is never cancelled.
+            named = title_task is not None and title_task.done() and not title_task.exception()
+            emit({"type": "done", "text": text_out, "title": title_task.result() if named else None})
         except asyncio.CancelledError:
             # Stop button, or daemon shutdown. Say so on the wire so the
             # client drops the spinner without rendering an error; the turn's
@@ -358,6 +355,14 @@ async def start_chat_run(
             # consumed on /api/events, and the heal is the persisted refetch.
             if not attached and gw.broadcaster is not None:
                 emit({"type": "run_done"})
+            if created and title_task is None:
+                start_title(run_id)  # no answer (Stop, error): still named
+            closed = True  # its None is queued: a late title goes to /api/events
+
+    # Resume/create awaited since the first check: simultaneous sends all passed
+    # it. Re-check with no await before registering so the cap holds.
+    if (busy := gw.busy_reason(session.id)) is not None:
+        raise HTTPException(409, busy)
 
     task = asyncio.create_task(run())
     chat_run.task = task

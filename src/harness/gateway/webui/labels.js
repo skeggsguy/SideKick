@@ -81,3 +81,14 @@ export function approvalOverlay(shown, covered, pending) {
   if (covered) return { show: covered, covered: null };
   return { show: null, covered: null };
 }
+
+/* What a REFUSED Stop press tells the user (status.js's stopRefused, the fx
+   maps' netStop catch — the button's only feedback channel, 2026-11-21: the
+   server's 409/404 used to land in a silent .catch and the press looked
+   broken). Pure over the error's message, like every mapping here. */
+export function refusalLabel(message) {
+  const msg = String(message || "");
+  if (/already finishing|^409/.test(msg)) return "Finishing up…";
+  if (/no live run|^404/.test(msg)) return "Nothing to stop";
+  return "Couldn't stop";
+}

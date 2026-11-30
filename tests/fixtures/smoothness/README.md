@@ -1,9 +1,60 @@
 # Front-end smoothness probe (plan frontend-smoothness, Step 8; BK-033)
 
+**BK-057 mechanism map (the `bgstop` red baseline, 2026-11-20).** A scheduled run on screen
+never arms Stop because of four sites, not one: (1) the arming gate — `webui/runstate.js:77`
+`stopTarget()` = `ui.liveTurn?.session ?? ui.resync?.id ?? ui.observed?.id`, and `ui.bgLive`
+(a bg run's ONLY client-side mark, T28) is deliberately not a stop source. The composer is
+effect-driven (`events.js:122` `composer: setSendMode` runs only for a ROUTED effect), so a
+`stopTarget()` fallback alone repaints nothing: the arming site has to RETURN `["composer","stop"]`
+(verified: a `stopTarget()`-only patch leaves the probe's mode read at `"send"`); (2) the join
+never arms it — `gateway/live.py:110` `_live_run` reads `gw.chat_runs` only, a bg run has no
+ChatRun, so `/messages` answers `live: null` and `runstate.js:416` `observeJoin` takes its `!live`
+branch to `observeEnd(id, null)`, which emits NOTHING (nothing is observed) — and `bgRunStart`
+(`runstate.js:337`), the transition that could arm, already fired before a mid-run join, so no
+arming transition runs at all (the join only paints the activity row: `resync.js:83` `rowJoin`
+with the `bg_live` payload); (3) BK-034's reroute arming route is shut —
+`runstate.js:191` `paintRerouted` arms only on `ev.seq != null` and bg-run events ride the
+broadcaster unstamped (the resume contract says so); (4) the resync DISARMS —
+`webui/resync.js:150` sends `active:false` to `abandonRun` (`runstate.js:353`), which clears
+without consulting `ui.bgLive` and returns `["composer","send"]`. Behind all four, the stop route
+itself 404s for a bg run (`gateway/routes/streaming.py:96`): it demands `gw.active_chats` AND
+`gw.chat_runs`, and an orchestrator run registers in neither. — Step-2 update
+(2026-11-20): this last one is FIXED: the route now stops a live bg run through
+`gw.background_runs` (the Orchestrator's registry, shared by reference; 202
+`{"stopped": True}`, the chat path's defer rule verbatim; 404 only when nothing is
+live). The four UI sites above remain — this map stays the red-baseline record. —
+Step-3 update (2026-11-21): the four UI sites are FIXED. `stopTarget()` gained a fourth
+fallback — the SCREEN's `ui.bgLive` mark (`screenBgHold()`) — and the same hold was taught
+to every hand-back (T09–T14 via `sendUnlessObserved`, T22 `abandonRun`, T12 `sendRejected`);
+`bgRunStart` now RETURNS `["composer","stop"]` when the run's session is on screen (site 2's
+arming rides the mark, effect-driven as site 1 demands); `runDoneWatched` hands Send back at
+the mark's only terminal, D4-scoped (site 4's clear now frees Stop only where it armed); and
+the entry half split to `webui/observe.js` at runstate's 420-line cap, where T31's `live:null`
+branch arms Stop on a marked screen instead of clearing — and restates Send once T34's
+`bg_live:null` heal frees the stale mark (sites 2+3: the join is the mid-run arming site;
+reroute arming stays seq-gated by design). The `bgstop` probe's mode reads prove it (step 4
+owns that promotion). — Cleric pass (2026-11-21): the arming sites are not the join
+alone — `events.js`'s `openLiveSession` MOUNTS a screen with no `/messages` fetch (the run
+toast's tap and the Schedules "Fire-now" auto-open), where neither the join nor `bgRunStart`
+(fired while the screen was elsewhere) could arm: `observe.js`'s `bgArm` reads the mark there.
+`bgrun` scenario A (Fire-now auto-open) and scenario D (toast tap) pin it; both read `send`
+before that arm landed. — Step-4 addendum (2026-11-21): the `bgstop` suite is registered and
+green. Its `stop` scenario presses the composer's Stop on a live scheduled run's chat watched by
+TWO pages: 202, one `run_done` per page (the broadcaster's exactly-one-sink rule), both composers
+back to Send un-reloaded, the runs row `cancelled`, the session frees (no more 409). Its `defer`
+scenario stops inside the run's silent tool: the run survives the press and ends only once
+`add_step` persisted tool_use + tool_result — both rows in `messages`, the row still `cancelled`.
+The screen-precedence call for `stopTarget()` (the run ON SCREEN is the run Stop names) is pinned
+cross-target in `tests/fixtures/jsunit/runstate.test.js`; its mutations are recorded in the BK-057
+build report. — multi-chat-stop (2026-11-23): the run state is per stream (`ui.liveTurns`, a
+`ui.resync` map) and the composer is the SCREEN's (`runclaims.js` `composerMode`): the
+quiet-screen T04 chain and the page-wide hold (`screenBgHold`/`sendUnlessObserved`) are gone,
+and `bgArm` became `observe.js`'s `screenEnter`, which restates the composer on every mount.
+
 Browser checks for every smoothness behaviour the plan shipped (BK-026..BK-032, BK-034..BK-036),
 promoted from the step-by-step scratch probe (`scratch/smoothness_probe/`). They run against the
 REAL web UI modules. The static suites use a mocked `/api/*` SSE (scroll_follow's
-`mock_fetch.js` + `probe_scroll.js`). Three suites use the REAL gateway app (`create_app`, a
+`mock_fetch.js` + `probe_scroll.js`). Five suites use the REAL gateway app (`create_app`, a
 scratch DB, an ephemeral port). There is no model, no token and no real account, and nothing ever
 talks to the live agentd on 8787.
 
@@ -13,18 +64,27 @@ Use `/opt/homebrew/bin/python3`, because it has Playwright. The uv venv delibera
 neither does `/usr/bin/python3`, which is the shell's first `python3` (learnings 2026-10-31). The
 browsers are the cached ones in `~/Library/Caches/ms-playwright/`: WebKit, plus the
 chrome-headless-shell via `executable_path`. The real-gateway suites start their server with
-`uv run python`, so `uv` must be on PATH. A full run takes about 21 min of real wall time (rAF
+`uv run python`, so `uv` must be on PATH. A full run takes about 22 min of real wall time (rAF
 pacing, no virtual time).
 
 Flags (all optional, `=`-joined like the sibling fixtures):
 
-    --only=stream,taps,toggles,pills,bgrun,activity,reopen,stopanywhere,senderstop,orphan   a subset
+    --only=stream,taps,toggles,pills,bgrun,activity,reopen,stopanywhere,senderstop,orphan,bgstop,multichat   a subset
     --engines=webkit[,chromium]   one engine (pills/bgrun/activity/reopen are webkit-only)
     --webui=DIR                   serve another web UI copy (red runs, below)
     --red=slack|keepat            toggles' own red modes (toggles.py docstring)
 
 Each suite also runs standalone (`/opt/homebrew/bin/python3 tests/fixtures/smoothness/<suite>.py
---engines=webkit`) with the same flags plus its own scenario filter (see its docstring).
+--engines=webkit`) with the same flags plus its own scenario filter (see its docstring). For the
+multi-chat suite:
+
+    /opt/homebrew/bin/python3 tests/fixtures/smoothness/multichat.py [--engines=webkit,chromium] [--webui=DIR]
+
+It spawns `multichat_server.py` (the real `create_app` at the Gateway's default chat cap of 3, a
+scratch DB, an ephemeral port, a fake agent that streams `n=<N>` tagged words at one per 0.1 s), drives one page per engine ×
+viewport, and stops every run it started between scenarios (`reap()`) so a failed scenario cannot
+hold the next one's cap. About 70 s for both engines (68 s via `run_probe.py --only=multichat`,
+2026-11-23).
 
 **Output.** Each suite runs as its own subprocess. Its stdout and stderr are **redirected to
 `scratch/smoothness_fixture/logs/<suite>.log`**, never piped, because a piped probe has hung.
@@ -67,6 +127,8 @@ in `instrument.js`.
 | `stopanywhere` | webkit, chromium | B opens A's live chat → Stop; switch away → Send, back → Stop; B's Stop ends the run and both pages show Send (A shows "Stopped"), with no reload; finish/gone/hidden variants | BK-034 (2b) |
 | `senderstop` | webkit, chromium | the sender's Stop holds on every 200 ms sample while `/live` is active, across a clean EOF, a stream error, hidden + visible, approval-push taps and a relaunch, then the run ends cleanly | BK-036 (2c) |
 | `orphan` | webkit, chromium | after every sleep/wake shape there is exactly 1 live `/api/events` stream server-side, and a published mark reaches the app once, from the current instance; `resurrect` models iOS reviving a `close()`d EventSource | BK-032 (7) |
+| `bgstop` | webkit, chromium | Stop on a scheduled run's chat ends it: 202, one `run_done` to each of two watching pages, composers back to Send un-reloaded, runs row `cancelled`, session freed; Stop inside a silent tool defers and lands the whole step (tool_use + result in `messages`) | BK-057 (4) |
+| `multichat` | webkit, chromium × iphone, ipad | three chats stream at once in ONE page: a fresh new chat reads Send while two stream (the original bug); a 4th send shows the 409 cap copy and no 4th run starts; Stop in B ends only B ("Stopped") while A and C keep receiving deltas; switching back reads Stop with a live row; B's freed place admits a new chat D, which finishes to Send; every run ends, no reload, no page errors | multi-chat-stop (4) |
 
 ## Hard asserts vs reported numbers (the timing rule)
 
@@ -116,6 +178,8 @@ both-engine runs as an exit-2 floor miss. Either way it isn't green. `--red=slac
 | toggles | `c6f9e33` | 17 FAIL (inner scrollers, wheel trapped, no Show all) |
 | toggles | tree + `--red=slack` | 7 FAIL (near-bottom closes, reduced-motion clamp close, iPad swap) |
 | orphan | `1eec9ca` | 4 FAIL, `resurrect` live streams per cycle 2, 3, 4, 5 (today 1, 1, 1, 1) |
+| bgstop | pre-fix tree, `scratch/backlog/evidence/bk-057-red.txt` (2026-11-20) | 6 FAIL (3/engine: no Stop arming on the run's screen, the running chat locks a send out, the stop route 404s) |
+| multichat | `e6124b4` (2026-11-23, both engines × iphone + ipad) | 64 FAIL of 96 (16 rows × 4 ports): row `2 new chat B … send -> Stop` fails first — B's send never starts — and 15 rows that depend on B/C/D follow (no cap 409, no per-chat Stop, no deltas); the fixed tree is 96/96 PASS |
 
 ## Known traps
 
@@ -177,7 +241,7 @@ On the iPhone (390 px) the headers re-wrap mid-word ("Before (s)" becomes "Befor
 - `metrics.py`: pure verdicts over the instrument's numbers (the hard targets)
 - `instrument.js`: the per-rAF sampler + the scenarios (`smooth`, `tapper`, `tapper2`, `thinker`, `toggler`, `longbody`, `long`)
 - `stream.py`, `taps.py`, `toggles.py`, `pills.py`, `bgrun.py`, `activity.py`, `reopen.py`: the static-site suites
-- `stopanywhere.py`, `senderstop.py` + `stopanywhere_server.py`; `orphan.py` + `orphan_server.py`: the real-gateway suites
+- `stopanywhere.py`, `senderstop.py` + `stopanywhere_server.py`; `orphan.py` + `orphan_server.py`; `bgstop.py` + `bgstop_server.py` (BK-057: the real gateway AND the real Orchestrator, fire-now); `multichat.py` + `multichat_server.py` (the real gateway at cap 3 + a slow fake agent): the real-gateway suites
 - `sim.py`, `sim_autorun.js`: the Simulator pass
 - The device checklist for the user's iPad/iPhone: `docs/smoothness-device-checklist.md`
 

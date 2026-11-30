@@ -345,13 +345,20 @@ window.__mock = {
       return frames;
     },
     // (b)-VIEWPORT: NO thinking strip at all — the completion boundary itself
-    // changes the VIEWPORT, not the content. app.js's turn_complete handler
-    // calls status.stop(), hiding #chat-status, the IN-FLOW row between
-    // #chat-jump and the composer (index.html; chat.css gives it its own
-    // flex space): #chat-log grows ~28 px taller, maxTop drops by the same
-    // ~28 px, and a browser clamps any unpinned view that was inside that
-    // strip — again with no setter write and no scrollHeight change. The
-    // last text delta is tagged "lastText" so the probe can wait for the
+    // changes (pre-BK-055: CHANGED) the VIEWPORT, not the content. app.js's
+    // turn_complete handler calls status.stop(), hiding #chat-status, the
+    // IN-FLOW row between #chat-jump and the composer (index.html; chat.css
+    // gives it its own flex space). Pre-BK-055 the row's ~28 px LEFT the
+    // layout: #chat-log grew 28 px taller, maxTop dropped by the same 28 px,
+    // and a browser clamped any unpinned view that was inside that strip —
+    // again with no setter write and no scrollHeight change (measured both
+    // engines: topDrop 28 = maxDrop, the text sliding into the freed space).
+    // Since BK-055 the row's space CLOSES ANIMATED (chat.css .cs-acc over
+    // --cs-dur — the settle): a wheel-parked reader is HELD across it
+    // (status-clamp-reader-held, holdShrink's slack) and a follower settles
+    // down into the freed height (the status-settle shape, run on this same
+    // script with no gesture).
+    // The last text delta is tagged "lastText" so the probe can wait for the
     // reveal to drain and park during the 2.4 s static window before the
     // tagged turn_complete.
     "status-clamp": function () {
@@ -417,12 +424,15 @@ window.__mock = {
     //   subHide — a ZERO-GROWTH phase change (thinking_done -> "Deciding next step…")
     //             hides the sub: the log grows ~16 px back and the widened
     //             gap absorbs it — top stays valid, view stays put;
-    //   shrink  — turn_complete hides the whole row (~28 px of log growth)
-    //             onto the RESTORED ~4 px gap: the clamp BITES, the
-    //             compensation write must land, the gap must survive — the
-    //             proof the bracket compensates MEASURED deltas, not a
-    //             hardcoded 28. Zero growth between subHide and the row hide
-    //             is why subHide carries no text.
+    //   shrink  — turn_complete closes the whole row: since BK-055 ANIMATED
+    //             (the settle), and the wheel-parked reader is HELD across it
+    //             (stop()'s holdShrink reserves the measured height as slack)
+    //             — nothing moves, nothing writes. Pre-BK-055 the row's ~28 px
+    //             of log growth landed ONTO the restored gap in ONE frame, the
+    //             clamp BITES and the compensation write carried the top down
+    //             WITH maxTop (measured deltas, not a hardcoded 28).
+    //             Zero growth between subHide and the row close is why subHide
+    //             carries no text.
     "status-sub": function () {
       var m = window.__mock;
       var frames = [{ payload: { type: "session" }, afterMs: 60 }];

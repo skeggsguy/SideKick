@@ -22,20 +22,35 @@ from .store import Fact, MemoryStore
 
 # ~600 tokens of always-on facts, at the usual ~4 chars/token.
 ALWAYS_ON_CHAR_BUDGET = 2400
+ALWAYS_ON_MAX_FACTS = 20
 SIMILAR_K = 8
+# ~750 tokens cap for Turn-1 similar facts so a handful of long entries cannot
+# dump 10k+ chars onto the opening user message. Always keeps the #1 match.
+SIMILAR_CHAR_BUDGET = 3000
 
 
-async def always_on_facts(store: MemoryStore) -> list[Fact]:
-    """The budgeted always-on facts, in render order."""
+async def select_always_on(store: MemoryStore) -> tuple[list[Fact], int]:
+    """Select budgeted always-on facts in render order, plus the overflow count
+    (active profile/preference facts that did not fit the 20-fact / 2400-char
+    cap)."""
+    candidates = await store.always_on(limit=1000)
     facts: list[Fact] = []
     used = 0
-    for fact in await store.always_on():
+    for fact in candidates:
+        if len(facts) >= ALWAYS_ON_MAX_FACTS:
+            break
         # Skip (not stop at) a fact that would blow the budget — one long
         # fact early in the confidence order must not drop everything after it.
         if used + len(fact.content) > ALWAYS_ON_CHAR_BUDGET:
             continue
         facts.append(fact)
         used += len(fact.content)
+    return facts, len(candidates) - len(facts)
+
+
+async def always_on_facts(store: MemoryStore) -> list[Fact]:
+    """The budgeted always-on facts, in render order."""
+    facts, _overflow = await select_always_on(store)
     return facts
 
 
@@ -85,7 +100,14 @@ async def memory_block(
     similar = await store.search(query, k=SIMILAR_K, mark_recalled=True)
 
     skip = set(exclude_ids)
-    facts = [f for f in similar if f.id not in skip]
+    candidates = [f for f in similar if f.id not in skip]
+    facts: list[Fact] = []
+    used = 0
+    for f in candidates:
+        if facts and used + len(f.content) > SIMILAR_CHAR_BUDGET:
+            continue
+        facts.append(f)
+        used += len(f.content)
     if not facts:
         return None
     total = await store.count_active()
@@ -115,7 +137,7 @@ async def memory_block(
 
 async def inject_first_turn(
     store: MemoryStore, session: Session, user_input: str
-) -> tuple[str, int, int]:
+) -> tuple[str, dict[str, int]]:
     """Freeze the profile and prepend the similar half — first turn only.
 
     The caller (Agent) runs this on a session with no messages yet. The
@@ -127,12 +149,12 @@ async def inject_first_turn(
     The similar facts then render via memory_block() (excluding the frozen
     ids) and prepend to the user text.
 
-    Returns (message text, profile chars, block chars — 0 when nothing
-    similar matched). The caller persists the returned text as the user
+    Returns (message text, trace stats dict with profile_chars, block_chars,
+    and profile_overflow). The caller persists the returned text as the user
     message and hands the memory extractor the PRE-injection text: fed
     the injected facts, it would re-extract what it just recalled.
     """
-    facts = await always_on_facts(store)
+    facts, overflow = await select_always_on(store)
     profile = render_profile(facts)
     session.memory_profile = profile
     if session.store is not None and session.id is not None:
@@ -140,6 +162,11 @@ async def inject_first_turn(
     block = await memory_block(
         store, user_input, {f.id for f in facts}, len(facts)
     )
+    stats = {
+        "profile_chars": len(profile),
+        "block_chars": len(block) if block is not None else 0,
+        "profile_overflow": overflow,
+    }
     if block is None:
-        return user_input, len(profile), 0
-    return f"{block}\n\n{user_input}", len(profile), len(block)
+        return user_input, stats
+    return f"{block}\n\n{user_input}", stats

@@ -2,7 +2,9 @@
 
 The browser suites are the manual tier (run_probe.py under
 /opt/homebrew/bin/python3, ~25 min — see the fixture README). What is pinned
-here is what silently decides whether a run means anything, offline:
+here is what silently decides whether a run means anything, offline. Never
+quote THIS suite's pass count as evidence a probe ran — run_probe.py IS the
+browser tier (BK-057):
 
 - the runner's flags parse exactly and reject typos with exit 2;
 - the rollup never reads green on a run that measured nothing: a timeout, a
@@ -192,6 +194,30 @@ def test_common_loads_scroll_follow_entry_swap_without_playwright():
     for f in ("mock_fetch.js", "probe_scroll.js"):
         assert f in sf.PROBE_ENTRY and (common.SCROLL_FOLLOW / f).is_file()
     assert common.WORK.relative_to(REPO).parts[0] == "scratch"  # gitignored
+
+
+# ── bgstop: the defer scenario's prompt swap is always undone ───────────────
+
+def test_bgstop_defer_restores_the_playbook_on_a_skip(monkeypatch):
+    """The defer scenario swaps the ONE trigger row's prompt for a DEFER shape
+    and must put it back even when the run never materializes (a skip-FAIL):
+    the next scenario/engine fires the same row and only re-labels it, so a
+    leaked DEFER prompt would silently reshape their runs."""
+    monkeypatch.syspath_prepend(str(FIX))  # bgstop imports its sibling `common`
+    mod = _load("bgstop")
+    calls = []
+
+    class _Ctx:
+        def close(self):
+            pass
+
+    monkeypatch.setattr(mod, "device", lambda b, inits=(): (_Ctx(), None, []))
+    monkeypatch.setattr(mod, "launch_run", lambda *a, **k: None)  # the skip path
+    monkeypatch.setattr(mod, "trigger_id", lambda: "trig1")
+    monkeypatch.setattr(mod, "api",
+                        lambda m, p, body=None, keep_stream=False: calls.append((m, p, body)) or (200, {}))
+    mod.sc_defer("webkit", None)  # prints the skip's own FAIL row; that is expected
+    assert ("PATCH", "api/triggers/trig1", {"prompt": mod.DEFAULT_PROMPT}) in calls
 
 
 # ── main(): the exit code the rollup really returns ─────────────────────────

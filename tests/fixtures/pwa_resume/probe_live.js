@@ -197,7 +197,7 @@ export async function runLiveResume({ check, sleep }) {
   DELIVER_SID = SID_T;
   resetTranscript();
   ui.sessionId = SID_T;
-  ui.resync = null;
+  ui.resync = {};
   window.__mock.sessions = [{ id: SID_T, title: "Live think run", channel: "web", active: true }];
   startRun({
     sid: SID_T, runId: "probe-run-think", persistedSeq: 0,
@@ -213,7 +213,7 @@ export async function runLiveResume({ check, sleep }) {
   addUserMsg("PROBE_LIVE think question");
   deliver(emit({ type: "thinking_delta", text: "RK-A1 " })); // seq 1, painted live
   deliver(emit({ type: "thinking_delta", text: "RK-A2 " })); // seq 2 — client watermark 2
-  ui.resync = { id: SID_T, seen: false }; // the socket died with the suspension
+  ui.resync = { [SID_T]: { id: SID_T, seen: false } }; // the socket died with the suspension
   suspend();
   emit({ type: "thinking_delta", text: "RK-B1 " }); // seq 3 — EMITTED WHILE HIDDEN:
   emit({ type: "thinking_delta", text: "RK-B2 " }); // seq 4 — no sink ever held them
@@ -246,7 +246,7 @@ export async function runLiveResume({ check, sleep }) {
   log.innerHTML = "";
   check("resume-mid-thinking control: the on-screen detector goes red on an emptied transcript",
     l1Pred() === false);
-  ui.resync = null;
+  ui.resync = {};
   window.__mock.liveRun = null;
 
   // =========================================================================
@@ -279,7 +279,7 @@ export async function runLiveResume({ check, sleep }) {
   deliver(emit({ type: "delta", text: "WD2 " })); // client watermark 3 (Step 6).
   deliver(emit({ type: "delta", text: "WD3 " }));
   finalizeAgentBubble();
-  ui.resync = { id: SID_W, seen: false };
+  ui.resync = { [SID_W]: { id: SID_W, seen: false } };
   suspend();
   // WD4 reaches no live sink while hidden, so it is in the /live snapshot
   // taken at resume AND delivered here on the reopened /api/events during the
@@ -301,7 +301,7 @@ export async function runLiveResume({ check, sleep }) {
   log.innerHTML = "";
   check("no-duplicate-words control: the once-each detector goes red on an emptied transcript",
     words.every((w) => countIn(log.textContent, w) === 1) === false);
-  ui.resync = null;
+  ui.resync = {};
   window.__mock.liveRun = null;
 
   // =========================================================================
@@ -337,7 +337,7 @@ export async function runLiveResume({ check, sleep }) {
   deliver(emit({ type: "thinking_delta", text: "THK-P1 " }));              // seq 6  | absent from
   deliver(emit({ type: "delta", text: "HEAD1 HEAD2 partial head, live when the socket died" })); // seq 7 / the store
   finalizeAgentBubble();
-  ui.resync = { id: SID_H, seen: false };
+  ui.resync = { [SID_H]: { id: SID_H, seen: false } };
   suspend();
   emit({ type: "delta", text: " HEAD3" });  // seq 8, 9: emitted while hidden —
   emit({ type: "delta", text: " TAIL1" });  // ring-only, fillable via /live only
@@ -365,7 +365,7 @@ export async function runLiveResume({ check, sleep }) {
   log.innerHTML = "";
   check("partial-head-survives control: the head detector goes red on an emptied transcript",
     l3Pred() === false);
-  ui.resync = null;
+  ui.resync = {};
   window.__mock.liveRun = null;
 
   // =========================================================================
@@ -407,7 +407,7 @@ export async function runLiveResume({ check, sleep }) {
   log.innerHTML = "";
   check("reopen-dedupe control: the once-each detector goes red on an emptied transcript",
     l5Pred() === false);
-  ui.resync = null;
+  ui.resync = {};
   window.__mock.liveRun = null;
 
   // =========================================================================
@@ -450,7 +450,7 @@ export async function runLiveResume({ check, sleep }) {
   log.innerHTML = "";
   check("seq-restart-new-run-paints control: the new-run detector goes red without R2A",
     l6Pred() === false);
-  ui.resync = null;
+  ui.resync = {};
   window.__mock.liveRun = null;
 
   // =========================================================================
@@ -481,7 +481,7 @@ export async function runLiveResume({ check, sleep }) {
   addUserMsg("PROBE_LIVE 2dev question");
   deliver(emit({ type: "delta", text: "D1 head of run A" })); // A seq 1, painted live
   finalizeAgentBubble();
-  ui.resync = { id: SID_D, seen: false };
+  ui.resync = { [SID_D]: { id: SID_D, seen: false } };
   suspend();
   const lrD = window.__mock.liveRun; // hidden: A ends (run_done never arrives),
   lrD.messagesMid = [ // the store commits, and B starts ELSEWHERE:
@@ -507,7 +507,7 @@ export async function runLiveResume({ check, sleep }) {
     return countIn(txt, "D1") === 1 && countIn(txt, "E1") === 1 && countIn(txt, "E2") === 1 &&
       joinCalls.some((c) => c.sid === SID_D && c.since === 1) && // asked at A's number
       window.__mock.calls.filter((x) => x.includes("/messages")).length > msgBeforeD &&
-      ui.resync === null && window.__mock.liveRun.active === true;
+      Object.keys(ui.resync).length === 0 && window.__mock.liveRun.active === true;
   };
   check("second-device-run: a /live batch naming a different run cold-joins — the new run's head (invisible to the old watermark) paints once, the old head once, resync clears",
     m1Pred(),
@@ -548,7 +548,7 @@ export async function runLiveResume({ check, sleep }) {
   log.innerHTML = "";
   check("second-device-run control: both detectors go red on an emptied transcript",
     m1Pred() === false && m2Pred() === false);
-  ui.resync = null;
+  ui.resync = {};
   window.__mock.liveRun = null;
 
   // =========================================================================
@@ -574,7 +574,7 @@ export async function runLiveResume({ check, sleep }) {
   deliver(emit({ type: "delta", text: "S2 " })); // A seq 2
   deliver(emit({ type: "delta", text: "S3 " })); // A seq 3 — client watermark 3
   finalizeAgentBubble();
-  ui.resync = { id: SID_S, seen: false };
+  ui.resync = { [SID_S]: { id: SID_S, seen: false } };
   suspend();
   const lrS = window.__mock.liveRun; // hidden: A ends (no run_done reaches us),
   lrS.messagesMid = [ // the store commits A, and B starts ELSEWHERE:
@@ -600,7 +600,7 @@ export async function runLiveResume({ check, sleep }) {
     return countIn(txt, "S1") === 1 && countIn(txt, "S2") === 1 &&
       countIn(txt, "S3") === 1 && countIn(txt, "T1") === 1 && countIn(txt, "T2") === 1 &&
       window.__mock.calls.filter((x) => x.includes("/messages")).length > msgBeforeS &&
-      ui.resync === null;
+      Object.keys(ui.resync).length === 0;
   };
   check("second-device-short-run: an EMPTY /live batch whose seq is BELOW my watermark cold-joins (a short new run's head is invisible to the old number)",
     m3Pred(),
@@ -609,7 +609,7 @@ export async function runLiveResume({ check, sleep }) {
   log.innerHTML = "";
   check("second-device-short-run control: the detector goes red on an emptied transcript",
     m3Pred() === false);
-  ui.resync = null;
+  ui.resync = {};
   window.__mock.liveRun = null;
 
   // =========================================================================
@@ -682,7 +682,7 @@ export async function runLiveResume({ check, sleep }) {
   log.innerHTML = "";
   check("empty-tail-join-provisional control: the detector goes red on an emptied transcript",
     m4Pred() === false);
-  ui.resync = null;
+  ui.resync = {};
   window.__mock.liveRun = null;
 
   // =========================================================================
@@ -728,7 +728,7 @@ export async function runLiveResume({ check, sleep }) {
   log.innerHTML = "";
   check("terminal-join-attribution control: the detector goes red on an emptied transcript",
     m5Pred() === false);
-  ui.resync = null;
+  ui.resync = {};
   window.__mock.liveRun = null;
 
   // missing-route (deploy-day version skew): an agentd that PREDATES /live
@@ -814,7 +814,7 @@ export async function runLiveResume({ check, sleep }) {
   window.__mock.liveRun = null;
   window.__mock.sessions = [];
   window.__mock.settled = true; // any later refetch sees a committed store
-  ui.resync = null;
+  ui.resync = {};
   ui.sessionId = null;
   delete document.visibilityState; // back to the engine's own answer (visible)
 }

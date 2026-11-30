@@ -64,12 +64,18 @@ Scenarios (one page PER ENGINE, sequential; each prints a TELEMETRY block):
                  closeSegments() collapses it AT the completion boundary.
                  All three assert the done frame itself stays flat — the
                  clamp lives at the segment boundary, not in the done path.
-  status-clamp  no thinking strip: turn_complete hides the IN-FLOW #chat-status
-                 row, so #chat-log grows ~28 px taller and maxTop drops by that
-                 much — a VIEWPORT height change (clientHeight), which a
-                 content-shrink-only compensation cannot see. Post-fix the hide
-                 carries the keepRead compensation write and the parked gap
-                 survives instead of the view clamping to the new bottom.
+  status-clamp  no thinking strip: turn_complete closes the IN-FLOW #chat-status
+                 row (BK-055: ANIMATED, chat.css .cs-acc over --cs-dur). Pre-BK-055
+                 the row's 28 px left the layout in ONE frame and dropped maxTop by
+                 as much — a VIEWPORT height change (clientHeight), invisible to any
+                 scrollHeight-keyed compensation — sliding the parked text 28 px down
+                 into the freed space. Now the wheel-parked reader must not move at
+                 all (BK-029; stop()'s holdShrink absorbs the height as slack) and the
+                 close must really animate (>= 5 clientHeight steps over >= 150 ms).
+  status-settle  the status-clamp shape with NO gesture — a FOLLOWER, the case BK-055
+                 was filed for: the close must EASE the view down into the freed
+                 height (the row's own height over --cs-dur), no single-frame jump and
+                 no jumpToBottom/snap in it (scenario_shrink park=False).
   stop-stopped  wheel up mid-run, then the run ends on `stopped` (app.js's
   stop-error  `stopped`/`error` handlers → addSystemMsg/addErrorMsg). The
                  terminal line lands WITHOUT a jump for an up-scrolled reader
@@ -79,12 +85,14 @@ Scenarios (one page PER ENGINE, sequential; each prints a TELEMETRY block):
                  in-flow row): shown by the 20 s slow-hint tick (the probe's
                  shiftClock jumps Date.now +21 s once the app has PROCESSED
                  the model_wait frame, so the tick lands in seconds, not 20
-                 s), hidden by the next phase, then the whole row hides at
+                 s), hidden by the next phase, then the whole row closes at
                  turn_complete — three clientHeight toggles mid-run. SHOW
                  and HIDE only move the viewport (the parked view must not
-                 move and nothing may write); the ROW HIDE grows the
-                 viewport onto the restored 4 px gap, so the clamp bites and
-                 the keepRead write must carry the top down WITH maxTop.
+                 move and nothing may write); the ROW CLOSE animates and holds
+                 this wheel-parked reader still (BK-055: the same two-sided
+                 contract as status-clamp) — pre-BK-055 it grew the viewport
+                 onto the restored 4 px gap in ONE frame, the clamp bit there,
+                 and the keepRead write carried the top down WITH maxTop.
   gate-followed the fake-scroller gate pin (criterion 3): seed 40 rows, then
   gate-unpinned drive the REAL paint paths (dispatchStream delta ticks + the
                  finalizeAgentBubble flush) with NO SSE — unfollowed the view
@@ -575,7 +583,8 @@ def wheel_to_bottom(page):
     page.wait_for_timeout(200)
 
 
-def scenario_shrink(page, name, sid, park_tag="thinkB", static_first=False, park=True):
+def scenario_shrink(page, name, sid, park_tag="thinkB", static_first=False, park=True,
+                    post_ms=220):
     """Run a shrink scenario: submit, wait for the park frame (the second
     thinking strip, or `park_tag`), park the unpinned view near the bottom
     while the log is STATIC, let the tagged shrink frame land, snap the
@@ -623,7 +632,7 @@ def scenario_shrink(page, name, sid, park_tag="thinkB", static_first=False, park
     except PlaywrightError as exc:
         raise HarnessError(f"timed out waiting for the shrink frame ({name}): {exc}") from None
     shrink_at = page.evaluate("() => window.__mock.tagAt.shrink")
-    page.wait_for_timeout(220)  # the clamp frame + a couple of settles
+    page.wait_for_timeout(post_ms)  # the clamp frame + settles (or the animated close)
     snapped = metrics(page)
     wait_done(page)
     page.wait_for_timeout(SETTLE_MS)
@@ -767,9 +776,13 @@ def scenario_status_sub(page, name, sid):
       sub HIDE   thinking_done's phase("Deciding next step…") hides the sub with ZERO
                  content growth: viewport grows back, the widened gap
                  absorbs it — still unmoved, still silent;
-      row HIDE   turn_complete (tag "shrink") hides the whole row onto the
-                 RESTORED ~4 px gap — the clamp bites and the keepRead
-                 compensation write must carry the top down WITH maxTop.
+      row CLOSE  turn_complete (tag "shrink") closes the whole row ANIMATED
+                 (BK-055, chat.css .cs-acc over --cs-dur): the wheel-parked
+                 reader is held (stop()'s holdShrink reserves the height as
+                 slack) and the close spreads over the row's duration.
+                 Pre-BK-055 the hide grew the viewport onto the restored
+                 ~4 px gap in ONE frame, the clamp bit there, and the keepRead
+                 compensation write carried the top down WITH maxTop.
 
     Returns telemetry + {parked, shown, hiddenEv, tagAt}."""
     print(f"scenario {name}: start", flush=True)
@@ -1174,8 +1187,10 @@ def run_recover(page, c: Checks, engine: str) -> None:
             m12["mode"] == "send" and m12["statusHidden"] is True,
             f"mode={m12['mode']} rowHidden={m12['statusHidden']}")
 
-    # -- T12b (D4/T22): the SAME 409 with a detached run's resync armed — the --
-    # -- hand-back must NOT strip Stop from the run that still needs it.
+    # -- T12b (D4/T22, multi-chat-stop): the SAME 409 with ANOTHER chat's --
+    # -- detached run armed — the hand-back is this screen's (Send); the other
+    # -- run keeps its recovery and its Stop lives in ITS chat. (Was: the
+    # -- composer stayed on stop here — the page-wide hold this plan retired.)
     page.evaluate("() => window.__probe.reset()")
     page.evaluate("() => window.__probe.armResync('probe-rc-detached-x')")
     page.evaluate("([n, s]) => window.__probe.arm(n, s)", ["t12-busy", "probe-rc-t12b"])
@@ -1184,11 +1199,12 @@ def run_recover(page, c: Checks, engine: str) -> None:
                   arg="another run is in flight (mock)", ms=5000)
     page.wait_for_timeout(400)
     mode_12b = metrics(page)["mode"]
-    c.check(nm("recover-t12b-stop-stays-for-detached: a 409 while a DIFFERENT run's "
-               "resync is armed shows the error line but keeps the composer on stop "
-               "(the composer is the only Stop affordance — the ternary over ui.resync)"),
-            line_b and mode_12b == "stop",
-            f"detailLineShown={line_b} mode={mode_12b}" + detail_extra())
+    kept_12b = page.evaluate("() => !!window.__probe.peek().resync['probe-rc-detached-x']")
+    c.check(nm("recover-t12b-send-on-this-screen: a 409 while ANOTHER chat's run is "
+               "detached shows the error line and hands THIS screen back to send — "
+               "the detached run's recovery is kept (its Stop is in its own chat)"),
+            line_b and mode_12b == "send" and kept_12b,
+            f"detailLineShown={line_b} mode={mode_12b} resyncKept={kept_12b}" + detail_extra())
 
     # -- T13: the fetch throws before any server answer — error line, NOT a --
     # -- detach (the never-started turn must not arm recovery).
@@ -1312,6 +1328,8 @@ def coverage_problem(engines, skips, rows):
             continue
         n = len(rows.get(engine, set()))
         if n < MIN_UNIQUE_PER_ENGINE:
+            # QUOTING NOTE: uniques print ONLY below this floor — to state an engine's count from a green
+            # run's output, parse the runner's own per-engine result blocks (never a summary line).
             return (f"{engine} produced {n} unique assertion(s), floor "
                     f"{MIN_UNIQUE_PER_ENGINE} — a scenario family did not run; a "
                     "zero-row results block must never read as green")
@@ -1855,12 +1873,21 @@ def run_guards(page, c, engine, port, cdp=None):
     jumped = metrics(page)
     wait_done(page, label="guard-send done")
     page.wait_for_timeout(400)
+    settled = metrics(page)
     c.check(nm("guard-send-jumps"),
             gap(up_) >= 300 and up_["pinned"] is False
-            and jumped["top"] >= jumped["h"] - jumped["ch"] - 2
-            and jumped["pinned"] is True,
+            # The send jumps (addUserMsg's jump stays unconditional by design) —
+            # and since BK-055 the row's space is still easing IN at +250 ms
+            # (Tom's "ease in too"), so "at the bottom" there means within the
+            # row's own height of it; by done + settle the follower is at the
+            # new bottom exactly (the row has closed again).
+            and jumped["top"] >= jumped["h"] - jumped["ch"] - (jumped.get("statusH") or 0) - 2
+            and jumped["pinned"] is True
+            and settled["top"] >= settled["h"] - settled["ch"] - 2
+            and settled["pinned"] is True,
             f"gapBeforeSend={gap(up_):.0f}px pinnedBefore={up_['pinned']} "
-            f"gapAfterSend={gap(jumped):.1f}px pinnedAfter={jumped['pinned']}")
+            f"gapAfterSend={gap(jumped):.1f}px statusH={jumped.get('statusH')} "
+            f"gapAtSettle={gap(settled):.1f}px pinnedAfter={jumped['pinned']}")
 
     # -- guard-open-jumps: sessions.js openSession() call site ---------------
     up(600)
@@ -2707,7 +2734,10 @@ def run_scenarios(page, c: Checks, pageerrors, engine="chromium") -> None:
     for sname, sname_sid in (("shrink-close", "probe-scroll-shrink-close"),
                              ("shrink-delta", "probe-scroll-shrink-delta"),
                              ("shrink-turn", "probe-scroll-shrink-turn")):
-        tel_x, st_x = scenario_shrink(page, sname, sname_sid)
+        # shrink-turn's frame is turn_complete, which since BK-055 also carries
+        # the row's ANIMATED close (--cs-dur 350 ms): snap AFTER it settles.
+        tel_x, st_x = scenario_shrink(page, sname, sname_sid,
+                                      post_ms=600 if sname == "shrink-turn" else 220)
         tail, parked = st_x["tail"], st_x["parked"]
         shrink_at = st_x["shrinkAt"]
         snapped = st_x["snapped"]
@@ -2752,14 +2782,22 @@ def run_scenarios(page, c: Checks, pageerrors, engine="chromium") -> None:
         comp_writes = [w for w in m["clampWrites"]
                        if "keepRead" in w["stack"] or "restoreRead" in w["stack"]]
         gap_after = snapped["h"] - snapped["ch"] - snapped["top"]
+        # What preserves the reader depends on the close (BK-030 vs BK-055): a
+        # CONTENT shrink is synchronous and keepRead restores the GAP; the
+        # row's ANIMATED close is out of that bracket's reach, so stop()'s
+        # holdShrink holds the TOP and the gap absorbs the height as slack.
+        held = (abs(snapped["top"] - parked["top"]) <= 2.5 if sname == "shrink-turn"
+                else gap_after >= gap - 2.5)
         c.check(nm(f"{sname}-flat: the segment close does not shrink the content "
-                   "(D2: no live tail), the parked reader keeps its gap and nothing "
-                   "writes but a named keepRead, pinned stayed false"),
+                   "(D2: no live tail), the parked reader is HELD (gap across a content "
+                   "shrink, top across BK-055's animated row close) and nothing writes "
+                   "but a named keepRead, pinned stayed false"),
                 tail_h is None and m["shrinkPx"] < 1
                 and len(comp_writes) == len(m["clampWrites"])
-                and gap_after >= gap - 2.5
+                and held
                 and snapped["pinned"] is False and snapped["pill"] is True,
                 f"tailH={tail_h} dScrollHeight={-m['shrinkPx']:+.1f}px "
+                f"dTop={snapped['top'] - parked['top']:+.1f}px "
                 f"gapParked={gap:.1f}px gapAfter={gap_after:.1f}px "
                 f"keepReadWrites={len(comp_writes)} writesInWindow={len(m['clampWrites'])} "
                 f"pinned@after={snapped['pinned']} pill@after={snapped['pill']}")
@@ -2877,38 +2915,39 @@ def run_scenarios(page, c: Checks, pageerrors, engine="chromium") -> None:
             and status_h >= 16 and 2 <= gap <= status_h - 6,
             f"gap={gap:.1f}px statusH={status_h} pinned={parked['pinned']} "
             f"pill={parked['pill']}")
-    # POST-FIX flip (README matrix): the status hide now CARRIES the
-    # compensation write; the view keeps its ~4 px read position instead of
-    # being clamped to the new bottom. The viewport change itself (maxTop
-    # drop, scrollHeight flat) still happens — it is the browser's clamp that
-    # must no longer eat the position. Pre-fix red three ways: no writes in
-    # the window, topDrop 24 vs maxDrop 28 (the clamp landed short of the
-    # gap), gap@drop 0 vs parked ~4.
-    comp_v = [w for w in mv["clampWrites"]
-              if "keepRead" in w["stack"] or "restoreRead" in w["stack"]]
-    c.check(nm("status-clamp-compensated: turn_complete hides the in-flow #chat-status "
-               "row (log grows TALLER, scrollHeight flat) and the viewport change "
-               "carries the keepRead compensation — the top moves WITH maxTop"),
-            mv["maxDrop"] >= 12 and mv["first"] is not None
-            and mv["atGap"] is not None and -50 <= mv["atGap"] <= 250
-            and abs(mv["topDrop"] - mv["maxDrop"]) <= 2.5
-            and abs(mv["hDrop"]) <= 2
-            and len(comp_v) >= 1 and len(comp_v) == len(mv["clampWrites"]),
-            f"maxTopDrop={mv['maxDrop']:+.1f}px scrollHeightDrop={mv['hDrop']:+.1f}px "
-            f"dScrollTop={mv['topDrop']:+.1f}px atGap={mv['atGap']}ms "
-            f"compWrites={len(comp_v)} writesAtClamp={len(mv['clampWrites'])} "
-            f"scrollEvents={len(mv['scrolls'])}")
-    vdrop = mv["first"] or {}
-    gap_v = (vdrop["h"] - vdrop["ch"] - vdrop["top"]) if vdrop else None
-    c.check(nm("status-clamp-read-preserved: the view keeps its parked gap above the "
-               "new maxTop (not clamped onto it), still unpinned with the pill"),
-            mv["first"] is not None and gap_v is not None
-            and abs(gap_v - gap) <= 2.5
+    # BK-055 (the SETTLE — Tom's live call, superseding the saved space): the
+    # row's space now closes ANIMATED (chat.css .cs-acc at --cs-dur), and the
+    # two readers get what BK-030/BK-029 already ruled for an animated close:
+    # a FOLLOWER rides it — the clamp eases them down into the freed height,
+    # the "slow scroll down", measured in the status-settle shape below — and
+    # a reader this scenario PARKED by wheel (pressed still: BK-029) must not
+    # move at all, so stop()'s holdShrink reserves the height as bottom slack
+    # first. Pre-BK-055 both moved 28 px in ONE frame (topDrop 28 = maxDrop,
+    # the keepRead write carrying the top down WITH maxTop).
+    close_v = [s for s in tel_v["samples"] if shrink_at - 8 <= s["t"] <= shrink_at + 700]
+    chs_v = [s["ch"] for s in close_v]
+    steps_v = sorted({round(c, 1) for c in chs_v})
+    moved_v = [s for s in close_v if abs(s["top"] - parked["top"]) > 0.5]
+    close_writes_v = in_window(tel_v["writes"], shrink_at, -8, 700)
+    c.check(nm("status-clamp-close-animated: the row's height leaves the layout over "
+               "--cs-dur (BK-055), never in one frame — clientHeight steps through the "
+               "collapse, >= 5 steps across >= 150 ms"),
+            len(steps_v) >= 5 and (len(close_v) >= 2
+                                   and close_v[-1]["t"] - close_v[0]["t"] >= 150),
+            f"chSteps={len(steps_v)} window={close_v[-1]['t'] - close_v[0]['t'] if len(close_v) >= 2 else 0:.0f}ms "
+            f"samples={len(close_v)} ch {chs_v[0] if chs_v else '?'} -> {chs_v[-1] if chs_v else '?'}")
+    vdrop = close_v[-1] if close_v else None
+    c.check(nm("status-clamp-reader-held: the wheel-parked reader does NOT move across the "
+               "close (BK-029: a press means stop moving — holdShrink's slack absorbs the "
+               "height), zero writes, still unpinned with the pill"),
+            vdrop is not None and abs(vdrop["top"] - parked["top"]) <= 2.5
+            and not moved_v and not close_writes_v
             and vdrop.get("pinned") is False and vdrop.get("pill") is True,
-            f"gapParked={gap:.1f}px gapAtDrop={gap_v if gap_v is None else f'{gap_v:.1f}'} "
-            f"topAtDrop={vdrop.get('top', '?')} "
-            f"newMaxTop={vdrop.get('h', 0) - vdrop.get('ch', 0):.0f} "
-            f"pinned@drop={vdrop.get('pinned')} pill@drop={vdrop.get('pill')}")
+            f"topParked={parked['top']:.1f} topAfter={vdrop.get('top', '?') if vdrop else '?'} "
+            f"movedSamples={len(moved_v)} writes={len(close_writes_v)} "
+            f"scrollHeightGrew={(vdrop.get('h', 0) - parked['h']) if vdrop else 0:+.0f}px "
+            f"pinned@after={vdrop.get('pinned') if vdrop else '?'} "
+            f"pill@after={vdrop.get('pill') if vdrop else '?'}")
     vpre, vpost = pre_post(tel_v)
     vjump = round(vpost["top"] - vpre["top"], 2)
     v_done_jumps = [w for w in writes_in(tel_v, -32, SETTLE_MS) if "jumpToBottom" in w["stack"]]
@@ -2917,6 +2956,49 @@ def run_scenarios(page, c: Checks, pageerrors, engine="chromium") -> None:
             abs(vjump) <= 2 and not v_done_jumps,
             f"dscrollTop={vjump:+.2f}px jumpToBottom@done={len(v_done_jumps)} "
             f"gapAtDone={vpost['h'] - vpost['ch'] - vpost['top']:.0f}px")
+
+    # -- (b)-viewport, the FOLLOWER side — BK-055's actual complaint ----------
+    # The park above is a reader who pressed still; Tom's report is a follower
+    # watching an answer finish. Same mock shape (status-clamp's script), NO
+    # gesture at all: the close must EASE the view down into the freed height —
+    # total move = the row's height, spread over --cs-dur with no single-frame
+    # jump, and no jumpToBottom/snap in it (the browser's clamp does the
+    # easing; the spring may only track the moving bottom).
+    tel_sf, st_sf = scenario_shrink(page, "status-clamp", "probe-scroll-status-settle",
+                                    park_tag="lastText", park=False, post_ms=700)
+    pre_sf = st_sf["parked"]
+    close_sf = [s for s in tel_sf["samples"]
+                if st_sf["shrinkAt"] - 8 <= s["t"] <= st_sf["shrinkAt"] + 700]
+    # The shape of the move, on CONSECUTIVE samples: an instant drop is one
+    # 28 px step (and every sample after it sits displaced), while the eased
+    # close is made of many small steps across --cs-dur. "Displaced samples"
+    # and their span measure nothing here — a one-frame drop stays displaced
+    # for as long as the window runs (learned on the 0s mutation run).
+    deltas_sf = [(b["t"], abs(b["top"] - a["top"])) for a, b in zip(close_sf, close_sf[1:])]
+    moving_sf = [(t, d) for t, d in deltas_sf if d > 0.2]
+    span_sf = (moving_sf[-1][0] - moving_sf[0][0]) if len(moving_sf) >= 2 else 0
+    max_step_sf = max((d for _, d in moving_sf), default=0.0)
+    total_sf = (pre_sf["top"] - close_sf[-1]["top"]) if close_sf else 0.0
+    yank_sf = [w for w in in_window(tel_sf["writes"], st_sf["shrinkAt"], -8, 700)
+               if "jumpToBottom" in w["stack"] or "snap" in w["stack"]]
+    fin_sf = close_sf[-1] if close_sf else None
+    gap_sf = (fin_sf["h"] - fin_sf["ch"] - fin_sf["top"]) if fin_sf else None
+    status_h_sf = pre_sf.get("statusH") or 0
+    print(f"SETTLE status-settle {engine}: shrinkAt={st_sf['shrinkAt']:.0f} "
+          f"statusH={status_h_sf} total={total_sf:+.1f}px span={span_sf:.0f}ms "
+          f"movingFrames={len(moving_sf)} maxStep={max_step_sf:.1f}px "
+          f"yankWrites={len(yank_sf)}", flush=True)
+    page.screenshot(path=str(WORK / f"status-settle-after-done-{engine}.png"))
+    c.check(nm("status-settle-eases: a FOLLOWER settles DOWN into the freed height (the "
+               "row's own height over --cs-dur) — made of many frames across >= 150 ms "
+               "with no single-frame jump, no jumpToBottom/snap, ending at the new bottom"),
+            status_h_sf >= 16 and abs(total_sf - status_h_sf) <= 3
+            and len(moving_sf) >= 5 and span_sf >= 150 and max_step_sf <= 8
+            and not yank_sf
+            and gap_sf is not None and gap_sf <= 3,
+            f"dScrollTop={total_sf:+.1f}px statusH={status_h_sf} span={span_sf:.0f}ms "
+            f"movingFrames={len(moving_sf)} maxStep={max_step_sf:.1f}px "
+            f"gapAfter={gap_sf} yankWrites={len(yank_sf)}")
 
     # -- terminal frame while scrolled up (BK-017 stop-up, wizard Q1.1) -------
     # The board's complaint with a different last frame: stopped/error land
@@ -3026,29 +3108,34 @@ def run_scenarios(page, c: Checks, pageerrors, engine="chromium") -> None:
             hide_move <= 2.5 and not hide_writes
             and all(s["pinned"] is False for s in hide_w),
             f"maxMove={hide_move:.1f}px writes={len(hide_writes)} subHidden={hidden_ev['hidden']}")
-    # ROW HIDE at turn_complete: sub already hidden, zero growth since — the
-    # ~28 px of viewport growth lands on the RESTORED ~4 px gap. The clamp
-    # BITES: the compensation write must carry the top down WITH maxTop and
-    # the gap must survive. Pre-fix: write-free clamp, gap 0 — red.
+    # ROW CLOSE at turn_complete: sub already hidden, zero growth since. Since
+    # BK-055 the row's space CLOSES ANIMATED (the settle), and this
+    # wheel-parked reader must not move across it either (BK-029; stop()'s
+    # holdShrink) — the same two-sided contract as status-clamp, riding the
+    # sub-line's toggles just above. Pre-BK-055 this was the clamp's bite
+    # (~28 px of viewport growth onto the restored 4 px gap), the keepRead
+    # write carrying the top down WITH maxTop — the same text drop.
     base_ss = last_before(tel_ss["samples"], tag_ss["shrink"] - 20)
-    mss = max_measure(tel_ss, tag_ss["shrink"], base_ss)
-    drop_ss = mss["first"] or {}
-    comp_ss = [w for w in mss["clampWrites"]
-               if "keepRead" in w["stack"] or "restoreRead" in w["stack"]]
-    gap_mss = gap_of(drop_ss) if drop_ss else None
     gap_base = gap_of(base_ss)
-    c.check(nm("status-sub-shrink-compensated: turn_complete hides the whole row "
-               "(maxTop drops onto the 4 px gap) and the viewport change carries "
-               "the keepRead compensation — the top moves WITH maxTop, the gap "
-               "survives, still unpinned"),
-            mss["maxDrop"] >= 12 and mss["first"] is not None
-            and abs(mss["topDrop"] - mss["maxDrop"]) <= 2.5
-            and len(comp_ss) >= 1 and len(comp_ss) == len(mss["clampWrites"])
-            and gap_mss is not None and abs(gap_mss - gap_base) <= 2.5
-            and drop_ss.get("pinned") is False,
-            f"maxTopDrop={mss['maxDrop']:+.1f}px dScrollTop={mss['topDrop']:+.1f}px "
-            f"gapBefore={gap_base:.1f}px gapAtDrop={gap_mss} "
-            f"compWrites={len(comp_ss)} writesAtClamp={len(mss['clampWrites'])}")
+    close_ss = [s for s in tel_ss["samples"]
+                if tag_ss["shrink"] - 8 <= s["t"] <= tag_ss["shrink"] + 700]
+    chs_ss = [s["ch"] for s in close_ss]
+    steps_ss = sorted({round(v, 1) for v in chs_ss})
+    moved_ss = [s for s in close_ss if abs(s["top"] - base_ss["top"]) > 0.5]
+    close_writes_ss = in_window(tel_ss["writes"], tag_ss["shrink"], -8, 700)
+    after_ss = close_ss[-1] if close_ss else None
+    c.check(nm("status-sub-row-close-held: turn_complete closes the whole row ANIMATED "
+               "(>= 5 clientHeight steps over >= 150 ms) and the wheel-parked reader does "
+               "not move — holdShrink's slack absorbs it, nothing writes, still unpinned"),
+            after_ss is not None and abs(after_ss["top"] - base_ss["top"]) <= 2.5
+            and not moved_ss and not close_writes_ss
+            and len(steps_ss) >= 5
+            and (len(close_ss) >= 2 and close_ss[-1]["t"] - close_ss[0]["t"] >= 150)
+            and after_ss.get("pinned") is False,
+            f"topBefore={base_ss['top']:.1f} "
+            f"topAfter={after_ss['top'] if after_ss else '?'} "
+            f"gapBefore={gap_base:.1f} movedSamples={len(moved_ss)} "
+            f"writes={len(close_writes_ss)} chSteps={len(steps_ss)}")
     ss_pre, ss_post = pre_post(tel_ss)
     ss_jumps = [w for w in writes_in(tel_ss, -32, SETTLE_MS) if "jumpToBottom" in w["stack"]]
     c.check(nm("status-sub-done-flat: the DONE frame moves nothing and calls no "

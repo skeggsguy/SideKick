@@ -3,12 +3,12 @@
    history in approval_history.js (re-exported for app.js). */
 "use strict";
 
-import { $, api, el, esc, riskBadge } from "./dom.js";
+import { $, api, el, esc } from "./dom.js";
 import { ui } from "./state.js";
 import { approvalWait } from "./status.js";
 import {
-  approvalFields, isIrreversible, prunePreviews, setPreviewRefresh,
-  sourceLines, watchChip,
+  approvalFields, approvalTitle, isIrreversible, prunePreviews, setPreviewRefresh,
+  sourceLines,
 } from "./approval_fields.js";
 
 export { loadApprovalsHistory } from "./approval_history.js";
@@ -46,7 +46,7 @@ function renderApprovalsList(approvals) {
   for (const a of approvals) {
     const card = el("div", "card");
     const title = el("div", "title");
-    title.innerHTML = `${riskBadge(a.classification)} ${esc(a.tool)}${watchChip(a)}`;
+    title.innerHTML = approvalTitle(a);
     const meta = el("div", "meta");
     meta.innerHTML = `${approvalFields(a)}${sourceLines(a)}` +
       `<br>run ${esc(a.run_id || "?")} · ${esc(a.created_at)}`;
@@ -84,7 +84,7 @@ function openApprovalModal(a, count) {
   const modal = $("#approval-modal");
   const outward = isIrreversible(a);
   modal.querySelector(".modal-card").classList.toggle("outward", outward);
-  $("#am-title").innerHTML = `${riskBadge(a.classification)} ${esc(a.tool)}${watchChip(a)}` +
+  $("#am-title").innerHTML = approvalTitle(a) +
     (count > 1 ? `<span class="approval-count">1 of ${count}</span>` : "");
   // Source + why-gated: textContent (both can embed model-written text).
   const src = $("#am-source");

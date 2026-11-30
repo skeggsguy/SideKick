@@ -3,8 +3,8 @@
    sessions.js) to avoid a module cycle. */
 "use strict";
 
-import { $, el, esc, loadCards, riskBadge } from "./dom.js";
-import { approvalFields, sourceLines, watchChip } from "./approval_fields.js";
+import { $, el, esc, loadCards } from "./dom.js";
+import { approvalFields, approvalTitle, sourceLines } from "./approval_fields.js";
 
 const STATUS_GLYPH = { approved: "✓", denied: "✗", expired: "⏱" };
 const STATUS_COLOR = { approved: "ok", denied: "bad", expired: "text" };
@@ -34,7 +34,7 @@ function historyCard(a) {
   const glyph = STATUS_GLYPH[a.status] || "·";
   const color = STATUS_COLOR[a.status] || "text";
   // Status carries a glyph (not colour-only) and is never rendered in --dim.
-  title.innerHTML = `${riskBadge(a.classification)} ${esc(a.tool)}${watchChip(a)} ` +
+  title.innerHTML = `${approvalTitle(a)} ` +
     `<span style="color:var(--${color})">${glyph} ${esc(a.status)}</span>`;
   let outcome = "";
   if (a.outcome_is_error === true) outcome = " · result: failed ⚠";

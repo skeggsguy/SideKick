@@ -1,8 +1,9 @@
 /* The live model-status row — the chat's ONLY visible "working" indicator.
 
-   Owns #chat-status (an in-flow row at the transcript's foot that reserves
-   its own space and vanishes at turn end; aria-hidden — a 1 Hz timer must
-   never tick inside the aria-live log).
+   Owns #chat-status (an in-flow row at the transcript's foot whose SPACE opens
+   and closes WITH THE RUN — BK-055: the .acc wrapper animates the collapse, so
+   the transcript settles into the freed height instead of dropping; aria-hidden
+   — a 1 Hz timer must never tick inside the aria-live log).
    start() on submit, phase() on every stream event that
    changes what's happening, warn() for a dropped stream, stop() at the turn's
    end. The mm:ss timer runs for the whole turn; the "local model can take a
@@ -10,12 +11,17 @@
 "use strict";
 
 import { $ } from "./dom.js";
-// BK-017: every toggle below changes #chat-status's height, and the row is
-// IN FLOW (chat.css #chat-status) — so each one changes #chat-log's clientHeight and
-// drops maxTop, clamping an unfollowed near-bottom view with no scroll call
-// anywhere. keepRead compensates the measured delta; the row stays in flow.
-import { keepRead } from "./follow.js";
-import { approvalOverlay, labelFor } from "./labels.js";
+// BK-017 + BK-055: the row is IN FLOW (chat.css #chat-status) and its
+// open/close is ANIMATED (chat.css .cs-acc at --cs-dur), so that height change
+// lands over frames and a FOLLOWER settles into it — the clamp easing them
+// down is the fix. An UNPINNED reader must not move at all (BK-029: a press
+// means "stop moving") — that is stop()'s holdShrink below. The row's CONTENT
+// writes are the other case: a wrapping label or the 20 s sub-line change the
+// box's height IN ONE FRAME, and so #chat-log's clientHeight and maxTop,
+// clamping an unfollowed near-bottom view with no scroll call anywhere.
+// keepRead compensates those measured deltas.
+import { keepRead, holdShrink, follow } from "./follow.js";
+import { approvalOverlay, labelFor, refusalLabel } from "./labels.js";
 
 const row = $("#chat-status");
 const labelEl = $("#chat-status-label");
@@ -45,6 +51,14 @@ function fmt(ms) {
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
 }
 
+/* The row's own open/close duration (chat.css: --cs-dur, mapped onto --acc-dur
+   by .cs-acc): holdShrink must hold its slack at least that long. */
+function csMs() {
+  const v = getComputedStyle(row).getPropertyValue("--cs-dur").trim();
+  const n = parseFloat(v) || 0;
+  return v.endsWith("ms") ? n : n * 1000;
+}
+
 function tick() {
   const now = Date.now();
   timerEl.textContent = fmt(now - t0);
@@ -59,10 +73,23 @@ function show(label, waiting) {
   // poll) keeps its clock — else the 20 s slow hint could never appear.
   const same = waiting && waitingSince !== null && shown?.label === label;
   shown = { label, waiting };
-  labelEl.textContent = label;
   if (!same) waitingSince = waiting ? Date.now() : null;
-  if (!subEl.hidden) keepRead(() => { subEl.hidden = true; });
-  if (row.hidden) keepRead(() => { row.hidden = false; });
+  // The row's CONTENT can change the box's height in one frame (a wrapping
+  // label, a still-showing sub-line), so the whole transition runs in ONE
+  // keepRead bracket. The `hidden` writes keep their guards: the probe's
+  // setter spy counts REAL toggles only.
+  let opened = false;
+  keepRead(() => {
+    labelEl.textContent = label;
+    if (!subEl.hidden) subEl.hidden = true;
+    if (row.hidden) { row.hidden = false; opened = true; }
+  });
+  // BK-055: the OPEN animates (the row's space eases in over --cs-dur), so a
+  // follower must ease UP with it. Deferred one frame ON PURPOSE: the send
+  // path applies ["statusStart", "paintUser"] in order and addUserMsg's
+  // unconditional jumpToBottom() stops this spring right after it starts —
+  // the rAF lands after that snap and begins the chase from the real bottom.
+  if (opened) requestAnimationFrame(follow);
   if (interval === null) {
     t0 = Date.now();
     tick();
@@ -105,6 +132,15 @@ export function warn(label) {
   show(label, false);
 }
 
+/* A REFUSED Stop press (netStop's catch in app.js/events.js): the server's
+   word — 409 "already finishing" (answer done; only the naming/extraction
+   tail runs) or 404 (nothing live). Silent before 2026-11-21, so the press
+   looked broken (the 2026-11-20 device trace). The note rides the row and the
+   run's own `done` closes it (statusStop) — it never outlives the run. */
+export function stopRefused(err) {
+  phase(refusalLabel(err && err.message), { waiting: true });
+}
+
 /* approvals.js, on every poll: is an approval pending for the on-screen chat?
    Only a visible row is overlaid — no run on screen, nothing to explain. */
 export function approvalWait(pending) {
@@ -119,9 +155,19 @@ export function stop() {
   clearInterval(interval);
   interval = null;
   waitingSince = null;
-  // The row is 28 px (more with the sub-line) of in-flow height vanishing at
-  // the completion boundary — the status-clamp BK-017 measured, bracketed.
-  if (!row.hidden) keepRead(() => { row.hidden = true; });
+  // BK-055: the row's space CLOSES ANIMATED (chat.css .cs-acc over --cs-dur),
+  // so the transcript SETTLES into the freed height instead of dropping 28 px
+  // in one frame (the pre-BK-055 clamp — scroll_follow status-clamp measured
+  // topDrop 28 = maxDrop). A follower rides that settle: the clamp easing them
+  // down IS the fix. An UNPINNED reader must not move at all (BK-029: a press
+  // means "stop moving") — holdShrink reserves the height as bottom slack
+  // BEFORE the close, sized on the MEASURED delta (row.offsetHeight: a turn
+  // ending with the sub-line showing closes 45, not 28) and held for the row's
+  // own duration. The guard stays — the probe's setter spy counts REAL toggles.
+  if (!row.hidden) {
+    holdShrink(row.offsetHeight, csMs());
+    row.hidden = true;
+  }
   row.classList.remove("warn");
 }
 

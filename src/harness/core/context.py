@@ -53,8 +53,10 @@ from .summarize import (
 )
 from .types import Message, Usage
 
-# Compact once the history estimate crosses this.
-BUDGET_TOKENS = 100_000
+# Compact once the history estimate crosses this. 130k history + ~6k system/
+# tools + 54k output (effort.json thinking_budget + answer reserve) ≈ 190k,
+# ~10k spare in inkling's 200k slot (decision 2026-11-24).
+BUDGET_TOKENS = 130_000
 # Keep at least this much recent conversation verbatim.
 KEEP_TOKENS = 15_000
 

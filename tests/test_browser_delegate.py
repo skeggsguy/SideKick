@@ -32,7 +32,7 @@ from test_agent_loop import ScriptedProvider
 # ---- helpers ----------------------------------------------------------------
 
 
-async def _dummy_approver(tool, args, classification, gate_kind=None):  # noqa: ANN001
+async def _dummy_approver(tool, args, classification, gate_kind=None, gate_detail=None):  # noqa: ANN001
     return "no"
 
 
@@ -404,7 +404,7 @@ def test_browser_delegate_in_egress_and_self_describing():
 
 async def test_child_inherits_parent_turn_effort():
     """The browser child runs at the PARENT turn's effort (read at spawn), so a
-    Low chat doesn't spawn xhigh browser steps; no parent effort = the
+    Low chat doesn't spawn high browser steps; no parent effort = the
     provider default (None)."""
     child = _make_child([LLMResponse(text="outcome: data\nok")])
     tool = BrowserDelegateTool(

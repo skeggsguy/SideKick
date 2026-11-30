@@ -442,7 +442,8 @@ How it works:
   emit, write the ring), `deliver()` hands the /api/events sink view of an
   event, and suspend/resume drive the production `visibilitychange` handlers.
 - `probe.js` paints a mid-stream transcript through the real handler, sets
-  the recovery state (`ui.resync = { id, seen }`), delivers `run_done`
+  the recovery state (`ui.resync = { [sid]: { id, seen } }`, a per-session
+  map since multi-chat-stop), delivers `run_done`
   (scenario A) and the first recovered delta followed by the terminal
   `run_done` (scenario B) through the production `window.__sk.handleRunEvent`
   hook, and watches `#chat-log` with MutationObservers (callbacks land on

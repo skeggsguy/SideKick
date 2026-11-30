@@ -23,8 +23,11 @@ deferrable tool matching no prefix — stays always-on, never silently hidden.
 Keep always-on the tools the system prompt tells the model to use unprompted
 (current_time, convert_time, recall) and the everyday ones (web_search/web_fetch,
 weather, notify — tools-less reminders run grouped and must alert by
-themselves). The file/sandbox tools are occasional-use and live in the
-"files" group, which registers first so it heads the catalog.
+themselves; calculator — 188 definition tokens vs the 200 tripwire, and a
+grouped one costs two extra round trips per sum, pinned in
+tests/test_conventions.py::test_calculator_is_always_on_not_grouped). The
+file/sandbox tools are occasional-use and live in the "files" group, which
+registers first so it heads the catalog.
 
 Open trap (eval can't catch it): a chat continuing a cron-started (closed-profile) session sees native
 calls in history, then emits grouped names natively → snapped to the nearest DECLARED name; read the trace.

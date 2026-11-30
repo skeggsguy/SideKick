@@ -89,10 +89,20 @@ def build_router(gw: Gateway) -> APIRouter:
         itself once the step is persisted, so we don't cancel here. After
         turn_complete the answer is on screen and only the naming/extraction
         tail remains — 409 rather than pretending a Stop undoes it.
+
+        A background (cron/watcher) run on this session answers through the
+        shared orchestrator registry (BK-057): it registers in neither
+        active_chats nor chat_runs, so the chat path can never see it. Same
+        defer rule via BackgroundRun.stop(); a bg run has no
+        answer_complete, so no 409 rule applies to it.
         """
         task = gw.active_chats.get(session_id)
         chat_run = gw.chat_runs.get(session_id)
         if task is None or chat_run is None or task.done():
+            bg_run = gw.background_runs.get(session_id)
+            if bg_run is not None and not bg_run.task.done():
+                bg_run.stop()
+                return {"stopped": True}
             raise HTTPException(404, "no live run on this chat")
         if chat_run.answer_complete:
             raise HTTPException(409, "already finishing")

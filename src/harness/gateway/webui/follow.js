@@ -35,7 +35,7 @@
    log's innerHTML. All scroll state is private to this module. */
 
 import { $ } from "./dom.js";
-import { screenRunLive } from "./runstate.js"; // D1's "streaming" (state.js only below it: DAG)
+import { screenRunLive } from "./runclaims.js"; // D1's "streaming" (state.js only below it: DAG)
 
 const log = $("#chat-log");
 const jumpBtn = $("#chat-jump");
@@ -416,5 +416,5 @@ jumpBtn.addEventListener("touchend", (e) => {
 }, { passive: false });
 
 // Composer autosize (app.js) shrinks #chat-log as the field grows; the browser
-// keeps scrollTop, hiding the newest messages. Re-bottom instantly while pinned.
+// keeps scrollTop, hiding the newest messages. Re-bottom instantly while pinned. OBSERVED AT IMPORT: a bare DOM scaffold (tests/fixtures/jsunit) needs #chat-form too — without it the page errors before any module runs (2026-10-30).
 new ResizeObserver(() => { if (pinned) snap(); }).observe($("#chat-form"));

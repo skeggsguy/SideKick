@@ -3,8 +3,9 @@
 P4 gives the harness durable memory: facts about you and episode summaries,
 stored in `harness.db` (migration 002), recalled at the start of every
 session, and written both by the agent (`remember`/`forget` tools) and by an
-automatic post-turn extraction job running on the on-device Apple Foundation
-Model (`providers/apple_fm.py`; no cloud call, no API key).
+automatic post-turn extraction job running on the utility backend
+(`HARNESS_UTILITY`: the llama-server's utility lane by default, or the
+on-device Apple Foundation Model; no cloud call, no API key).
 
 Everything works out of the box in **degraded mode** (keyword recall). For
 semantic recall, install Ollama and the embedding model — one-time, ~270 MB.
@@ -40,7 +41,7 @@ search is vector-only, so an unindexed fact is invisible until back-filled.
 | Job | Model | Notes |
 |---|---|---|
 | Embeddings (index + recall) | `nomic-embed-text` via Ollama, 768-d | no cloud fallback — mixed-model vectors would corrupt similarity |
-| Post-turn fact/episode extraction | on-device Apple Foundation Model (`HARNESS_APPLE_FM=off` disables) | runs after every completed turn; failures are traced to `run_events`, never break the turn |
+| Post-turn fact/episode extraction | `HARNESS_UTILITY`: `server` (default — the llama-server's utility lane) or `apple` (on-device Apple Foundation Model) | runs after every completed turn, off its critical path (120 s bound); up to 40k chars per side of the turn — sized for the server lane, so on `apple` a long turn overflows the 8k window and its extraction fails; failures are traced to `run_events`, never break the turn |
 | Vector store | `sqlite-vec` in the main `harness.db` | vec tables are created at runtime by `MemoryStore.setup()`, not by migrations |
 
 ## 3. CLI

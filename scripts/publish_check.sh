@@ -13,6 +13,11 @@
 #   content  — regexes over every text file in the tree
 #   filename — file types that must never ship at all
 #
+# GREEN HERE IS NOT PII-CLEAN: a 2026-11-01 prose review of a regex-green diff
+# found ~25 personal items (real places/brands, a bank, quoted user turns).
+# Every publish round: this script first, then READ every changed file and add
+# what the read finds to publish_check.local so it cannot come back.
+#
 # EXCEPTIONS are deliberate, individually justified, and few. Every entry is
 # "pattern-id|path|reason". Adding one is a decision; if this list starts
 # growing, the pattern is wrong, not the tree.

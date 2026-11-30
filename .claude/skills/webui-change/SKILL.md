@@ -33,6 +33,7 @@ description: Use when making changes to the web UI (HTML, CSS, JavaScript)
 5. **`uv run pytest`** — gateway/webui tests green.
 
 6. **For any change with visible behavior**, spawn the **webui-verify** subagent and act on its verdict. Skip only for trivial copy changes.
+   Device proof for the iPhone/iPad home-screen PWAs runs in Xcode's iOS simulator, no physical device needed — webui-verify's "Device-proof criteria in the iOS simulator" section (decisions.md 2026-11-20, BK-056).
 
 ## Guardrails
 

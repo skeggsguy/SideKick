@@ -539,6 +539,71 @@ async def test_egress_budget_counts_only_executed_calls():
     assert agent._turn_ctx.egress_calls == 2
 
 
+async def test_egress_budget_block_grant_end_to_end():
+    """BK-058 end to end through the real Agent + ToolDispatcher + policy
+    check: an approval at the turn egress budget grants the next BLOCK of
+    calls, so 6 executed fetches at budget 2 produce EXACTLY 2 prompts — at
+    calls 3 and 5 — while calls 1, 2, 4, 6 auto-run. The second prompt fires
+    exactly when egress_calls == limit + block. Pre-BK-058 this same walk
+    prompted on every call past the cap (4 prompts): the morning-briefing
+    bug. Delegation-scope budgets are the untouched twin (test_envelope_policy)."""
+    provider = ScriptedProvider(
+        [_fetch_step(f"t{i}", f"https://ok.test/{i}") for i in range(1, 7)]
+        + [LLMResponse(text="done")]
+    )
+    agent = build_agent(provider, [FakeFetchTool()])
+    agent.policy.egress_budget = 2
+
+    prompts: list[dict] = []
+
+    async def counting_approver(
+        tool_name: str,
+        args: dict,
+        classification: ActionClass,
+        gate_kind: str | None = None,
+        gate_detail: dict | None = None,
+    ) -> str:
+        prompts.append({"gate_kind": gate_kind, "gate_detail": gate_detail})
+        return "yes"
+
+    agent.policy.approver = counting_approver
+    session = Session()
+    # ok.test named in the prompt so the (separate) destination gate stays
+    # out of this test — only the budget gate may fire here.
+    final = await agent.run_turn(session, "walk https://ok.test pages 1-6")
+    assert final == "done"
+
+    # Every call executed: denied calls never execute and never count, so 6
+    # "fetched" results + the counter prove each prompt let its own call run.
+    tool_results = [
+        r for m in session.messages if m.role == "tool" for r in m.tool_results
+    ]
+    assert len(tool_results) == 6
+    assert all(r.is_error is False for r in tool_results)
+    assert all(r.content == "fetched" for r in tool_results)
+
+    # The approver is consulted ONLY when a gate fires, so the prompt count IS
+    # the auto-run proof for calls 1, 2, 4, 6; the used counter at prompt time
+    # pins WHICH calls prompted: used 2 ⇒ call 3, used 4 ⇒ call 5.
+    assert len(prompts) == 2, (
+        f"expected exactly 2 prompts (calls 3 and 5), got {len(prompts)}: "
+        + "; ".join(f"{p['gate_kind']} at {p['gate_detail']}" for p in prompts)
+    )
+    assert [p["gate_kind"] for p in prompts] == ["egress_budget"] * 2
+    d1, d2 = (p["gate_detail"] for p in prompts)
+    assert d1 == {"used": 2, "limit": 2, "scope": "turn", "block": 2}
+    assert d2 == {"used": 4, "limit": 4, "scope": "turn", "block": 2}
+    # The plan's criterion, verbatim: the second prompt fires exactly when
+    # egress_calls == limit + block (the limit the FIRST card showed, widened
+    # by exactly one block — d2["used"] == d1["limit"] + d1["block"]).
+    assert d2["used"] == d1["limit"] + d1["block"]
+
+    # Two approvals bought exactly two blocks (2 + 2 headroom), and the turn
+    # ends with all 6 calls counted — reset comes free next turn (_seed_turn).
+    assert agent._turn_ctx.egress_calls == 6
+    assert agent._turn_ctx.egress_granted == 4
+
+
 async def test_run_turn_provides_ledger():
     """The fail-open trap: TurnContext defaults ledger to None (gate off), so
     run_turn MUST be the one constructing it with the session ledger."""
@@ -816,8 +881,9 @@ async def test_cancel_racing_inside_add_assistant_does_not_double_persist(db):
 
 async def test_lifecycle_hooks_fire_in_order():
     """on_run_start → on_model_call (per call) → on_answer_complete, and the
-    answer hook lands BEFORE memory extraction (that tail is what the UI no
-    longer waits on). Pinning the contract the chat route wires against."""
+    answer hook lands BEFORE memory extraction — which is BACKGROUND work now
+    (schedule(), decision 2026-10-01: the UI no longer waits on that tail).
+    Pinning the contract the chat route wires against."""
     order: list[str] = []
 
     class OrderProvider(ScriptedProvider):
@@ -831,6 +897,9 @@ async def test_lifecycle_hooks_fire_in_order():
         async def extract(self, run_id, user_input, final_text):
             order.append("extract")
 
+        def schedule(self, run_id, user_input, final_text):
+            return asyncio.create_task(self.extract(run_id, user_input, final_text))
+
     provider = OrderProvider([LLMResponse(text="done")])
     registry = ToolRegistry()
     agent = Agent(
@@ -841,11 +910,42 @@ async def test_lifecycle_hooks_fire_in_order():
         on_answer_complete=lambda: order.append("answer_complete"),
     )
     await agent.run_turn(Session(), "hi")
+    await asyncio.sleep(0)  # extraction runs as its own task (schedule())
 
     # The hook must fire before the provider call it precedes in the loop.
     assert order == [
         "run_start", "model_hook", "model_call", "answer_complete", "extract",
     ]
+
+
+async def test_run_turn_does_not_wait_for_memory_extraction():
+    """2026-11-20 incident: a failed extraction held run_turn's return 2 min
+    16 s — the chat's `done` and the composer's Send waited on best-effort
+    work. run_turn must RETURN while the tail is still running (the tail must
+    still START, or this test is wired to nothing)."""
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class BlockingExtractor:
+        def schedule(self, run_id, user_input, final_text):
+            async def _tail():
+                started.set()
+                await release.wait()
+
+            return asyncio.create_task(_tail())
+
+    agent = Agent(
+        provider=ScriptedProvider([LLMResponse(text="done")]),
+        registry=ToolRegistry(), system_prompt="test", policy=PolicyEngine(),
+        memory_extractor=BlockingExtractor(),
+    )
+    # If _finish_answer ever awaits extraction again, this times out (the
+    # tail below never releases until after run_turn returned).
+    await asyncio.wait_for(agent.run_turn(Session(), "hi"), 1.0)
+    await asyncio.sleep(0)  # the scheduled tail gets its first tick
+    assert started.is_set(), "the extraction tail must still be SCHEDULED"
+    release.set()
+    await asyncio.sleep(0.01)  # it finishes quietly — no hang, no error
 
 
 # ---- BK-037: a dispatched relay call, measured in the recorded audit row ------

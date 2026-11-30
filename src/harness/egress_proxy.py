@@ -14,6 +14,10 @@ redirects internally, so this is the per-hop gate for the browser half.
 
 Stdlib asyncio only — no dependencies, importable (and unit-testable) with no
 browser installed. No top-level side effects; main() is the console script.
+BK-054 FD policy lives in two places: main() best-effort raises the soft
+RLIMIT_NOFILE (the launchd default 256 got us EMFILE-killed at accept), and
+_tunnel reaps connections silent for TUNNEL_IDLE_S so pooled browser tunnels
+stop holding their two FDs forever.
 
 Supports the two things a browser needs from an HTTP/1.1 forward proxy:
 - CONNECT host:port  → validate, open a raw tunnel to the validated IP.
@@ -25,6 +29,7 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import resource
 import socket
 from typing import Awaitable, Callable
 from urllib.parse import urlsplit
@@ -46,6 +51,17 @@ _HEAD_LIMIT = 64 * 1024
 _HEAD_TIMEOUT = 30.0
 _CONNECT_TIMEOUT = 15.0
 _PUMP_CHUNK = 65_536
+
+# BK-054. launchd hands the service the system 256 soft maxfiles; healthy
+# usage is ~43 FDs but idle pooled Chrome tunnels used to hold 2 FDs each for
+# the browser's whole life. main() best-effort raises the soft limit to this
+# (capped at hard); tests patch the name raise_fd_limit reads, not this.
+_FD_TARGET = 4096
+# A tunnel with no bytes in EITHER direction for this many seconds is closed
+# both ways (see _tunnel). Patchable by name in tests — the watchdog re-reads
+# the global every pass. 120 s of literal silence drops a long-poll/SSE;
+# Chrome reconnects, which is cheaper than an EMFILE-killed accept loop.
+TUNNEL_IDLE_S = 120.0
 
 Resolver = Callable[[str], Awaitable[list[str]]]
 Connector = Callable[[list[str], int], Awaitable[tuple[asyncio.StreamReader, asyncio.StreamWriter]]]
@@ -177,12 +193,18 @@ def rewrite_absolute_form(head: bytes) -> tuple[bytes, str, int]:
     return new_head, parts.hostname, parts.port or 80
 
 
-async def _pump(src: asyncio.StreamReader, dst: asyncio.StreamWriter) -> None:
+async def _pump(
+    src: asyncio.StreamReader,
+    dst: asyncio.StreamWriter,
+    on_activity: Callable[[], None] | None = None,
+) -> None:
     try:
         while True:
             chunk = await src.read(_PUMP_CHUNK)
             if not chunk:
                 break
+            if on_activity is not None:
+                on_activity()  # resets the tunnel's idle window (BK-054)
             dst.write(chunk)
             await dst.drain()
     except (OSError, asyncio.IncompleteReadError):
@@ -201,10 +223,46 @@ async def _tunnel(
     upstream_r: asyncio.StreamReader,
     upstream_w: asyncio.StreamWriter,
 ) -> None:
-    """Pump bytes both ways until both directions hit EOF/error."""
-    await asyncio.gather(
-        _pump(client_r, upstream_w), _pump(upstream_r, client_w)
-    )
+    """Pump bytes both ways until both directions hit EOF/error, or until
+    TUNNEL_IDLE_S passes with no bytes in either direction (BK-054).
+
+    The idle window exists because persistent Chrome pools CONNECT tunnels:
+    with no reap each parked tunnel held its two FDs until Chrome closed it,
+    and against launchd's 256 soft maxfiles the accept loop eventually died
+    of EMFILE (1,395 times in one log). Silence is bidirectional — any chunk
+    either way resets the window — and expiry closes BOTH writers; the
+    pumps then end on connection_lost like any other teardown and the
+    handler's finally closes everything idempotently."""
+    loop = asyncio.get_running_loop()
+    last = [loop.time()]  # one-element cell: the pumps' bump is visible here
+
+    def _bump() -> None:
+        last[0] = loop.time()
+
+    async def _idle_watchdog() -> None:
+        while True:
+            # Re-read TUNNEL_IDLE_S every pass so tests can monkeypatch it.
+            await asyncio.sleep(TUNNEL_IDLE_S / 4)
+            if loop.time() - last[0] < TUNNEL_IDLE_S:
+                continue
+            for w in (client_w, upstream_w):
+                try:
+                    w.close()
+                except OSError:
+                    pass
+            return
+
+    watchdog = asyncio.ensure_future(_idle_watchdog())
+    try:
+        await asyncio.gather(
+            _pump(client_r, upstream_w, _bump), _pump(upstream_r, client_w, _bump)
+        )
+    finally:
+        watchdog.cancel()
+        try:
+            await watchdog
+        except asyncio.CancelledError:
+            pass
 
 
 async def _close(writer: asyncio.StreamWriter) -> None:
@@ -290,6 +348,37 @@ async def _serve(host: str, port: int) -> None:
         await server.serve_forever()
 
 
+def raise_fd_limit(target: int = _FD_TARGET) -> int:
+    """BK-054 A: best-effort raise of RLIMIT_NOFILE soft to `target`, capped
+    at the hard limit. The launchd-spawned service inherits the system 256
+    soft maxfiles; the accept loop dies of EMFILE long before an idle-choked
+    browser lane needs 4096. NEVER raises — a box where the call is refused
+    must still get its proxy; the startup log line reports what we ended up
+    with. Returns the effective soft limit (-1 if unknowable, or if the soft
+    limit is already the RLIM_INFINITY sentinel).
+
+    Reaches the module via the `resource` global by name (tests patch
+    `harness.egress_proxy.resource`, never the stdlib module itself)."""
+    try:
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    except Exception:
+        return -1
+    if soft < 0:  # already unlimited (RLIM_INFINITY reads -1 off macOS)
+        return soft
+    try:
+        # RLIM_INFINITY is +9.2e18 on macOS but -1 elsewhere (rlim_t is
+        # unsigned and CPython reads it back signed), so a non-positive hard
+        # limit means "unlimited": min(4096, -1) is -1, which would make the
+        # raise below silently never happen.
+        ceiling = min(target, hard) if hard > 0 else target
+        if soft < ceiling:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (ceiling, hard))
+            soft = ceiling
+    except Exception:
+        pass  # stay on the inherited soft limit; the log line reports it
+    return soft
+
+
 def main() -> None:
     """Console entrypoint (`egress-proxy`) — run by the chrome-proxy unit."""
     import argparse
@@ -300,6 +389,13 @@ def main() -> None:
     parser.add_argument("--host", default=LISTEN_HOST)
     parser.add_argument("--port", type=int, default=LISTEN_PORT)
     args = parser.parse_args()
+    soft = raise_fd_limit()
+    # One greppable line, read by the BK-054 deploy check
+    # (`grep 'maxfiles soft=' ~/Library/Logs/harness/egress-proxy.log`).
+    print(
+        f"egress-proxy starting on {args.host}:{args.port} maxfiles soft={soft}",
+        flush=True,
+    )
     asyncio.run(_serve(args.host, args.port))
 
 

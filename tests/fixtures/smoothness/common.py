@@ -225,6 +225,8 @@ def spawn_server(script: str, webui: Path, stderr_name: str):
 
 
 def stop_server(proc, errlog) -> None:
+    # Terminates by PID on purpose: concurrent runs spawn SAME-NAMED probe servers from sibling
+    # worktrees, so `pkill -f <script>` would kill another run's server too (BK-037 era).
     proc.terminate()
     try:
         proc.wait(timeout=10)

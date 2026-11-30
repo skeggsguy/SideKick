@@ -122,6 +122,33 @@ def test_chat_log_ships_overflow_anchor_none():
     )
 
 
+def test_chat_status_settles_by_accordion():
+    """BK-055 (the settle): the live-turn status row's space opens and closes
+    WITH THE RUN, animated by the BK-030 grid accordion at its own slower feel
+    value (--cs-dur), so the transcript eases into the freed height instead of
+    dropping 28 px in one frame. Every piece is load-bearing and a one-word
+    edit each: no wrapper = no animation, display:none on the row = the box
+    leaves the layout instantly (the drop returns), a missing --cs-dur = an
+    invalid transition (instant again)."""
+    css = (REPO / "src" / "harness" / "gateway" / "webui" / "chat.css").read_text()
+    html = (REPO / "src" / "harness" / "gateway" / "webui" / "index.html").read_text()
+    assert re.search(r'<div class="acc cs-acc">\s*<div class="acc-in">\s*<div id="chat-status"', html), (
+        "#chat-status is no longer inside the .acc.cs-acc > .acc-in wrapper — its space can "
+        "only open/close in one frame again (BK-055's settle)")
+    cs = re.search(r"\.cs-acc\s*\{([^}]*)\}", css)
+    assert cs is not None and "--acc-dur: var(--cs-dur)" in cs.group(1), (
+        ".cs-acc no longer maps --acc-dur onto --cs-dur — the row would settle at the "
+        "toggles' 200 ms, or not at all")
+    assert re.search(r"--cs-dur:\s*\d+m?s", css), (
+        "--cs-dur (the settle's own feel value) is not defined — var(--cs-dur) makes the "
+        "transition invalid and the collapse instant")
+    assert "--cs-dur: 0s" in css, (
+        "reduced motion no longer snaps the settle (--cs-dur: 0s)")
+    assert not re.search(r"#chat-status\[hidden\]\s*\{[^}]*display:\s*none", css), (
+        "#chat-status[hidden] hides by display:none again — the box leaves the layout in "
+        "one frame and the end-of-turn drop is back (pre-BK-055: topDrop 28 = maxDrop)")
+
+
 def test_mock_chat_appends_to_existing_sessions():
     """The mock must APPEND turns to a session's stored rows, never replace
     them — a replacing mock hides the history from openSession(), and the

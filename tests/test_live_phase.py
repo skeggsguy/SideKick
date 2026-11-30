@@ -51,7 +51,8 @@ def test_bg_live_tracks_one_run_per_session_until_run_done():
 async def test_messages_carries_bg_live_for_a_running_cron_session(db):
     sessions = SessionStore(db)
     gw = Gateway(sessions=sessions, runs=RunStore(db), approval_store=None, waiter=None,
-                 triggers=None, bus=None, push=None, agent_factory=None)
+                 triggers=None, bus=None, push=None, agent_factory=None,
+                 chat_effort="high")
     sid = (await Session.create(sessions, channel="web")).id
     gw.bg_live.observe({"type": "run_start", "session_id": sid})
     gw.bg_live.observe({"type": "tool_call", "session_id": sid, "tool": "web_search"})

@@ -13,17 +13,21 @@ from conftest import gotcha
 
 def approver_returning(answer: str):
     calls: list[tuple[str, dict, ActionClass, str | None]] = []
+    details: list[dict | None] = []
 
     async def approve(
         tool: str,
         args: dict,
         classification: ActionClass,
         gate_kind: str | None = None,
+        gate_detail: dict | None = None,
     ) -> str:
         calls.append((tool, args, classification, gate_kind))
+        details.append(gate_detail)
         return answer
 
     approve.calls = calls
+    approve.details = details
     return approve
 
 
@@ -594,6 +598,69 @@ async def test_destination_gate_skipped_without_ledger_or_url():
         assert decision == "auto", args
 
 
+_RELAY_URL = (
+    # Shape of the 2026-11-07 audit row 10386 (http://, unseen host).
+    "http://routify-file-proxy-sg.oss-ap-southeast-1.aliyuncs.com/proxy_temp_file/"
+    "production/2026-11-08/trace_x/requestId_y/abc.25053v1?Expires=1&Signature=z"
+)
+
+
+async def test_relay_host_never_reaches_the_approver():
+    """BK-037 relay hosts skip the new-destination gate, the taint gates and
+    browser_navigate's OUTWARD prompt: the tool's check_target refuses them
+    before DNS with the directive, so a prompt only pestered the user and fed
+    the model "denied by user" instead (2026-11-07 regression)."""
+    ctx, _ = _ctx(secret_read=True)
+    policy = PolicyEngine()
+    approve = approver_returning("no")
+    policy.approver = approve
+
+    for tool in ("web_fetch", "browser_fetch", "rss_fetch", "reddit_comments", "hn_comments"):
+        decision, reason = await policy.check(
+            tool, {"url": _RELAY_URL}, ActionClass.READ_ONLY, context=ctx
+        )
+        assert decision == "auto", tool
+        assert "confabulated relay host" in reason
+    decision, _ = await policy.check(
+        "browser_navigate", {"url": _RELAY_URL.replace("http:", "HTTPS:")},
+        ActionClass.OUTWARD, context=ctx,
+    )
+    assert decision == "auto"
+    assert not approve.calls
+
+
+async def test_relay_bypass_is_host_anchored():
+    """Only the URL's real host counts: a relay label in userinfo, path or
+    query, a near-miss vendor, or a non-URL tool must still be gated."""
+    ctx, _ = _ctx()
+    policy = PolicyEngine()
+    policy.approver = approver_returning("no")
+    relay = "routify-file-proxy-sg.oss-ap-southeast-1.aliyuncs.com"
+    for url in (
+        f"https://{relay}@evil.test/",
+        f"https://evil.test/{relay}",
+        f"https://evil.test/?u=https://{relay}/x",
+        "https://routify-file-proxy-sg.example.com/x",
+    ):
+        decision, _ = await policy.check(
+            "web_fetch", {"url": url}, ActionClass.READ_ONLY, context=ctx
+        )
+        assert decision == "denied", url
+
+    # Not a destination-gated tool: the bypass never applies.
+    decision, _ = await policy.check(
+        "gmail_send", {"url": f"https://{relay}/"}, ActionClass.OUTWARD, context=ctx
+    )
+    assert decision == "denied"
+
+    # Restricted runs keep their semantics (deny, no approver either way).
+    restricted = PolicyEngine(autonomy=Autonomy.RESTRICTED)
+    decision, _ = await restricted.check(
+        "browser_navigate", {"url": f"https://{relay}/"}, ActionClass.OUTWARD, context=ctx
+    )
+    assert decision == "denied"
+
+
 def test_domain_matching_normalization():
     """www-strip, case-folding, subdomain-of-seed allowed, parent NOT
     allowed, IP literals exact, and no registrable-domain collapse (a co.uk
@@ -634,7 +701,9 @@ async def test_egress_budget_over_cap_prompts_under_cap_auto():
         "web_search", {"query": "q"}, ActionClass.READ_ONLY, context=ctx
     )
     assert decision == "approved"
-    assert "egress budget" in reason
+    # BK-058: the reason names the grant the approval bought (see the
+    # block-grant tests below for what that does to the next calls).
+    assert "granted the next block of 3 outbound calls" in reason
     assert len(approve.calls) == 1
     assert approve.calls[0][3] == "egress_budget"
 
@@ -643,6 +712,145 @@ async def test_egress_budget_over_cap_prompts_under_cap_auto():
         "gmail_read", {}, ActionClass.READ_ONLY, context=ctx
     )
     assert decision == "auto"
+
+
+async def test_egress_budget_approval_grants_one_block_then_reprompts():
+    """BK-058: approving at the cap grants the next block of egress_budget
+    calls, so the gate re-prompts a FULL BLOCK later, not on every call (the
+    morning-briefing bug: one prompt per request past the cap). The block is
+    counted from the gated call — effective limits 3 → 6 → 9, the Decided
+    40 → 80 → 120 — so with budget 3 prompts land on calls 4, 7, 10 and the
+    calls between them auto-run."""
+    ctx, _ = _ctx(egress_calls=3)
+    policy = PolicyEngine(egress_budget=3)
+    approve = approver_returning("yes")
+    policy.approver = approve
+
+    async def call():
+        """One egress call; the dispatcher counts EXECUTED calls only, so a
+        denied call would leave the counter where it was (none here)."""
+        decision, reason = await policy.check(
+            "web_search", {"query": "q"}, ActionClass.READ_ONLY, context=ctx
+        )
+        assert decision in ("auto", "approved"), decision
+        if decision != "denied":
+            ctx.egress_calls += 1
+        return decision, reason
+
+    prompts, autos = [], []
+    for call_no in range(4, 12):  # calls 4..11
+        decision, reason = await call()
+        if decision == "approved":
+            prompts.append((call_no, reason))
+        else:
+            autos.append(call_no)
+
+    assert [n for n, _ in prompts] == [4, 7, 10]
+    assert autos == [5, 6, 8, 9, 11]
+    assert all("granted the next block of 3 outbound calls" in r for _, r in prompts)
+    # gate_detail's limit is the EFFECTIVE limit the card must read against,
+    # and "block" is the grant size the card copy names (BK-058 step 2).
+    assert approve.details == [
+        {"used": 3, "limit": 3, "scope": "turn", "block": 3},
+        {"used": 6, "limit": 6, "scope": "turn", "block": 3},
+        {"used": 9, "limit": 9, "scope": "turn", "block": 3},
+    ]
+
+
+async def test_egress_budget_denied_grants_no_block():
+    """A "no" runs nothing and grants nothing: the next call prompts again."""
+    ctx, _ = _ctx(egress_calls=3)
+    policy = PolicyEngine(egress_budget=3)
+    approve = approver_returning("no")
+    policy.approver = approve
+    for _ in range(2):
+        decision, _ = await policy.check(
+            "web_search", {"query": "q"}, ActionClass.READ_ONLY, context=ctx
+        )
+        assert decision == "denied"
+    assert len(approve.calls) == 2  # prompted both times — nothing was granted
+    assert ctx.egress_granted == 0
+
+
+async def test_egress_budget_always_grants_exactly_one_block():
+    """"always" paces exactly like "yes": one block, then the gate re-prompts
+    — never the rest of the turn (Decided 2026-11-20; one approval clearing
+    the turn would dissolve the chunked-exfil bound the budget exists for)."""
+    ctx, _ = _ctx(egress_calls=3)
+    policy = PolicyEngine(egress_budget=3)
+    approve = approver_returning("always")
+    policy.approver = approve
+
+    decision, reason = await policy.check(
+        "web_search", {"query": "q"}, ActionClass.READ_ONLY, context=ctx
+    )
+    assert decision == "approved"
+    assert "granted the next block of 3 outbound calls" in reason
+    ctx.egress_calls = 4
+    assert ctx.egress_granted == 3  # exactly ONE block, not the turn
+
+    for _ in (4, 5):  # calls 5 and 6 auto-run inside the block
+        decision, _ = await policy.check(
+            "web_search", {"query": "q"}, ActionClass.READ_ONLY, context=ctx
+        )
+        assert decision == "auto"
+        ctx.egress_calls += 1
+
+    # Call 7: "always" did NOT stick — the gate re-prompts at the block edge.
+    decision, _ = await policy.check(
+        "web_search", {"query": "q"}, ActionClass.READ_ONLY, context=ctx
+    )
+    assert decision == "approved"
+    assert len(approve.calls) == 2
+
+
+async def test_security_gates_grant_no_egress_blocks():
+    """Decided 2026-11-20: the block extends only the volume-pacing gate —
+    approving a secret_read / internal_probe / new_destination call runs THAT
+    call and adds nothing to the turn's egress limit (they keep prompting
+    per event)."""
+    policy = PolicyEngine(egress_budget=3)
+    policy.approver = approver_returning("yes")
+
+    ctx, ledger = _ctx(secret_read=True)
+    ledger.seed_text("https://ok.test")  # seen destination: the taint is the gate
+    decision, reason = await policy.check(
+        "web_fetch", {"url": "https://ok.test/"}, ActionClass.READ_ONLY, context=ctx
+    )
+    assert decision == "approved" and "secret-class read" in reason
+    assert ctx.egress_granted == 0
+
+    ctx, ledger = _ctx(internal_probe=True)
+    ledger.seed_text("https://ok.test")
+    decision, reason = await policy.check(
+        "web_fetch", {"url": "https://ok.test/"}, ActionClass.READ_ONLY, context=ctx
+    )
+    assert decision == "approved" and "internal address probed" in reason
+    assert ctx.egress_granted == 0
+
+    ctx, _ = _ctx()  # fresh ledger: the host is unseen → the destination gate
+    decision, reason = await policy.check(
+        "web_fetch", {"url": "https://evil.test/"}, ActionClass.READ_ONLY, context=ctx
+    )
+    assert decision == "approved" and "new destination" in reason
+    assert ctx.egress_granted == 0
+
+
+async def test_egress_budget_zero_kill_switch_still_gates_every_call():
+    """HARNESS_EGRESS_BUDGET=0 must keep meaning "gate every call": an
+    approval grants a block of 0, so the very next call prompts again."""
+    ctx, _ = _ctx()
+    policy = PolicyEngine(egress_budget=0)
+    approve = approver_returning("yes")
+    policy.approver = approve
+    for _ in range(3):
+        decision, _ = await policy.check(
+            "web_search", {"query": "q"}, ActionClass.READ_ONLY, context=ctx
+        )
+        assert decision == "approved"
+        ctx.egress_calls += 1
+    assert len(approve.calls) == 3  # prompted every time — never an auto-run
+    assert ctx.egress_granted == 0  # a block of 0 added nothing
 
 
 async def test_egress_budget_denied_without_approver():

@@ -26,15 +26,15 @@ def _local_effort_params(
 ) -> dict[str, Any]:
     """Local-lane effort mapping. The fork's /v1/messages ignores adaptive /
     disabled / output_config and passes chat_template_kwargs through, so the
-    template flags are ALWAYS explicit (its implicit default is xhigh). off
-    renders no thinking; the others also cap thinking with an `enabled` budget
-    so a long think can't consume the whole output. `answer_headroom` is that
-    output reserve: compaction passes its full summary-band ceiling so the
-    guaranteed think space never competes with a band-ceiling summary
-    (Step 4); every other caller keeps the default."""
+    template flags are ALWAYS explicit — never left to the template's implicit
+    default. Thinking is always on; the level is the model's own
+    (``efforts.py`` maps the UI's low/medium/high to this template level).
+    Thinking is also capped with an `enabled` budget so a long think can't
+    consume the whole output. `answer_headroom` is that output reserve:
+    compaction passes its full summary-band ceiling so the guaranteed think
+    space never competes with a band-ceiling summary (Step 4); every other
+    caller keeps the default."""
     # The template renders this instruction FIRST: changing effort mid-chat busts the prefix cache.
-    if effort == "off":
-        return {"extra_body": {"chat_template_kwargs": {"enable_thinking": False}}}
     return {
         "thinking": {
             "type": "enabled",
@@ -47,7 +47,6 @@ def _local_effort_params(
             }
         },
     }
-
 
 
 _THINKING_BLOCK_TYPES = ("thinking", "redacted_thinking")

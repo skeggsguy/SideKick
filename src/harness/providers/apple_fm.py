@@ -1,7 +1,8 @@
-"""Apple's on-device Foundation Model (apple-fm-sdk): the small utility tier.
+"""Apple's on-device Foundation Model (apple-fm-sdk): the reserve utility backend.
 
-Gmail triage, approval forecasting, chat titles, memory extraction — the
-jobs that must stay on-device, private, and free. Guided generation
+Gmail triage, approval forecasting, chat titles, memory extraction run here
+when HARNESS_UTILITY=apple (local_lane.utility_provider; the default is the
+llama server's utility lane, providers/server_utility.py). Guided generation
 (constrained decoding) backs the narrow local contract (classify / title /
 extract), mirroring the OllamaProvider degrade contract: a None result means
 "unavailable or unusable", never an exception across that boundary.
@@ -17,7 +18,6 @@ extract return None with last_error set.
 from __future__ import annotations
 
 import asyncio
-import os
 import re
 import string
 import sys
@@ -29,7 +29,11 @@ from ..core.types import LLMResponse, Message
 from ..tools.base import Tool
 from .base import LLMProvider, OnEvent, OnTextDelta
 
-# Tokens held back from the context window for the reply itself.
+# Tokens held back from the context window for the reply itself — and since
+# 2026-11-21 ENFORCED as the reply's hard cap (extract()'s GenerationOptions),
+# so the pre-check's budget is honest: a runaway reply can no longer grow past
+# the reserve and blow the SESSION's context mid-generation (2026-11-20's
+# 2 min 16 s extraction stall — LanguageModelError "transcript exceeded").
 RESPONSE_RESERVE = 512
 
 _probe_note_printed = False
@@ -79,6 +83,7 @@ def _extraction_generable() -> type:
                     "category": str,
                     "source": str,
                     "horizon": str,
+                    "scope": str,
                     "supersedes": Optional[int],
                 }
             },
@@ -90,6 +95,10 @@ def _extraction_generable() -> type:
         )
         fact.horizon = fm.guide(
             "how long it stays true", anyOf=["days", "months", "lasting"]
+        )
+        fact.scope = fm.guide(
+            "whether it applies to every chat or only a specific topic",
+            anyOf=["global", "topic"],
         )
         fact.supersedes = fm.guide("id of an <existing_memory> fact this corrects")
         fact = fm.generable("one durable memory fact")(fact)
@@ -106,7 +115,7 @@ def _extraction_generable() -> type:
 
 
 class AppleFMUnavailableError(RuntimeError):
-    """Apple Intelligence is off / the model is not ready / HARNESS_APPLE_FM=off."""
+    """Apple Intelligence is off / the model is not ready."""
 
 
 # The status-255 shape apple-fm-sdk surfaces for a macOS refusal (the sdk
@@ -174,17 +183,14 @@ class AppleFMProvider(LLMProvider):
     model = "apple-foundation-model"
 
     def __init__(self) -> None:
-        self.enabled = os.environ.get(
-            "HARNESS_APPLE_FM", "on"
-        ).strip().lower() not in ("off", "0", "false")
+        # Built only when HARNESS_UTILITY=apple (local_lane.utility_provider
+        # owns the switch; the old HARNESS_APPLE_FM kill switch is retired).
         self.last_error: str | None = None
-        self._model = fm.SystemLanguageModel() if self.enabled else None
+        self._model = fm.SystemLanguageModel()
         self._note_unavailable_once()
 
     def unavailable_reason(self) -> str | None:
         """None when a call should work; a human-readable reason otherwise."""
-        if not self.enabled:
-            return "HARNESS_APPLE_FM=off"
         available, reason = self._model.is_available()
         return None if available else f"Apple Intelligence unavailable ({reason})"
 
@@ -294,7 +300,10 @@ class AppleFMProvider(LLMProvider):
         last_error set."""
         try:
             result = await self._respond(
-                instruction, text, generable=_extraction_generable()
+                instruction, text, generable=_extraction_generable(),
+                # Hard response cap = the pre-check's reserve: the budget the
+                # overflow check promises, so generation cannot run past it.
+                options=fm.GenerationOptions(maximum_response_tokens=RESPONSE_RESERVE),
             )
         except Exception as e:  # noqa: BLE001 - contract: never raise, last_error carries it
             self.last_error = f"{type(e).__name__}: {e}"
@@ -308,6 +317,7 @@ class AppleFMProvider(LLMProvider):
                     "category": getattr(f, "category", None),
                     "source": getattr(f, "source", None),
                     "horizon": getattr(f, "horizon", None),
+                    "scope": getattr(f, "scope", None),
                     "supersedes": supersedes if isinstance(supersedes, int) else None,
                 }
             )
@@ -316,7 +326,9 @@ class AppleFMProvider(LLMProvider):
         self.last_error = None
         return {"facts": facts, "episode": episode or None}
 
-    async def _respond(self, instructions: str, prompt: str, *, generable=None):
+    async def _respond(
+        self, instructions: str, prompt: str, *, generable=None, options=None
+    ):
         """One generation on a fresh session (sessions accumulate transcripts;
         utility calls are independent). The SDK serializes per session and
         tolerates concurrent sessions, so no external lock."""
@@ -336,12 +348,12 @@ class AppleFMProvider(LLMProvider):
         session = fm.LanguageModelSession(
             instructions=instructions, model=self._model
         )
-        return await session.respond(prompt, generating=generable)
+        return await session.respond(prompt, generating=generable, options=options)
 
     def _note_unavailable_once(self) -> None:
         """One stderr note per process (the daemon builds a provider per run)."""
         global _probe_note_printed
-        if _probe_note_printed or not self.enabled:
+        if _probe_note_printed:
             return
         _probe_note_printed = True
         reason = self.unavailable_reason()

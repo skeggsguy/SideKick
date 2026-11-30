@@ -4,11 +4,12 @@
      http://: ES modules reject file:// (.claude/gotchas.md, "Headless browser
      check").
 
-     The page is DELIBERATELY bare — no index.html DOM fixture. This tier
-     drives DOM-free modules (replay.js, runstate.js: the design doc §2.6
-     keeps runstate renderer-free precisely so it runs here);
-     anything that touches the page at import time (transcript.js et al)
-     belongs to the probe tier (tests/fixtures/pwa_resume).
+     The page carries no index.html fixture — only the handful of ids the
+     modules under test grab at import (BK-052's composer block below;
+     replay.js/runstate.js need none — design §2.6 keeps runstate
+     renderer-free precisely so). The admission rule is rAF-FREE, not
+     DOM-free: rAF-paced code belongs to the probe tier
+     (tests/fixtures/pwa_resume), and the stub below makes a violation loud.
 
      run_jsunit.py parses the JSUNIT-RESULTS block out of the
      chrome-headless-shell --dump-dom output. The inline handler below is the
@@ -24,6 +25,32 @@
 <pre id="jsunit-results">JSUNIT-RESULTS-BEGIN
 (running)
 JSUNIT-RESULTS-END</pre>
+<!-- BK-052 attach.test.js scaffold: the composer ids attach.js grabs at
+     import time (#chat-attach / #chat-attach-input / #attach-bar, as
+     index.html ships them) plus the transcript chain's import-time ids
+     (#chat-log + #chat-jump + #chat-form per .claude/gotchas.md — a
+     scaffold importing that chain needs #chat-form too or follow.js throws
+     at import and the page sits at its sentinel — and #chat-greeting per
+     greeting.js; mirrors tests/fixtures/../scratch/bk052/probe.html). The
+     RED baseline for BK-052 ran on the pre-fix attach.js, which pulled the
+     chain in; the fixed one dropped the transcript import (the failure
+     signal moved to the chip), but the ids stay: if the chain ever comes
+     back through attach's graph, this page must not rot silently. Sits
+     BEFORE the module script: module scripts defer, so the ids exist when
+     attach.js evaluates. -->
+<div id="chat-greeting" hidden aria-hidden="true">
+  <p id="chat-greeting-text"></p>
+</div>
+<div id="chat-log" role="log" aria-live="polite"></div>
+<button type="button" id="chat-jump" aria-label="Jump to latest" hidden>↓ Latest</button>
+<div id="attach-bar" hidden></div>
+<form id="chat-form" hidden aria-hidden="true">
+  <textarea id="chat-input" rows="2" autocomplete="off"></textarea>
+  <button type="button" id="chat-attach" aria-label="Attach a photo or document">📎</button>
+  <input type="file" id="chat-attach-input" accept="image/*,.pdf,.docx,.xlsx,.txt,.md" multiple hidden>
+  <button type="submit" id="chat-send">Send</button>
+</form>
+<div id="sr-status" class="sr-only" aria-live="polite"></div>
 <script>
 // The admission rule ENFORCED, not just documented: rAF callbacks never fire
 // under --virtual-time-budget (gotchas), so the budget this tier keeps would

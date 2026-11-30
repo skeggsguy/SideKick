@@ -127,7 +127,7 @@ async function main() {
     if (log.children.length === 0) emptyFrames += 1;
   });
   mo.observe(log, { childList: true });
-  ui.resync = { id: SID, seen: false }; // the stream died; the run survived
+  ui.resync = { [SID]: { id: SID, seen: false } }; // the stream died; the run survived
   const beforeChars = log.innerHTML.length;
   window.__mock.settled = true; // the detached run FINISHED: the store committed
   window.__sk.handleRunEvent({ type: "run_done", session_id: SID });
@@ -139,7 +139,7 @@ async function main() {
     `observer empty-checkpoints=${emptyFrames}; pre-recovery html ${beforeChars} chars`);
 
   check("recovery: run_done cleared the resync state (real events.js branch ran)",
-    ui.resync === null, `resync=${JSON.stringify(ui.resync)}`);
+    Object.keys(ui.resync).length === 0, `resync=${JSON.stringify(ui.resync)}`);
 
   await sleep(400); // fetch resolves at FETCH_DELAY_MS; the replay paints after
   check("recovery: refetched transcript painted", log.innerHTML.includes(HEALED));
@@ -179,7 +179,7 @@ async function main() {
   mo2.observe(log, { childList: true, subtree: true, characterData: true });
   const fetchesBeforeResume = msgFetches();
   window.__mock.settled = false; // a NEW answer is mid-call: the store lacks it
-  ui.resync = { id: SID, seen: false };
+  ui.resync = { [SID]: { id: SID, seen: false } };
   window.__sk.handleRunEvent({ type: "delta", text: TAIL_FRAGMENT, session_id: SID });
   finalizeAgentBubble(); // reveal the spliced tail, as a real browser would
   await sleep(RESUME_WAIT_MS); // outlast the mocked fetch window entirely
@@ -241,7 +241,7 @@ async function main() {
     !!fPainted && fPainted.classList.contains("streaming") &&
       log.textContent.includes(F_PARTIAL),
     fPainted ? fPainted.className : "(no .think painted)");
-  ui.resync = { id: SID, seen: false };
+  ui.resync = { [SID]: { id: SID, seen: false } };
   armLog(); // the log window covers the recovery path only
   window.__sk.handleRunEvent({ type: "tool_call", tool: "probe_tool", args: { a: 1 }, session_id: SID });
   check("F catching-up: the streaming strip closed to .think.done (real startToolPill→endThinking)",
@@ -307,7 +307,7 @@ async function main() {
       /Thought for \d+s/.test(stripLabel(thinkEl())), stripLabel(thinkEl()));
   dispatchStream({ type: "delta", text: "PROBE_G answer finished while backgrounded" });
   finalizeAgentBubble();
-  ui.resync = { id: SID, seen: false };
+  ui.resync = { [SID]: { id: SID, seen: false } };
   armLog(); // fresh window: G's log excludes F's entries
   window.__mock.settled = true; // committed before we came back
   window.__sk.handleRunEvent({ type: "run_done", session_id: SID });
@@ -357,7 +357,7 @@ async function main() {
   finalizeAgentBubble();
   startThinking(); // frozen streaming state, as in F
   appendThinking(THINK_TEXT);
-  ui.resync = { id: SID, seen: false };
+  ui.resync = { [SID]: { id: SID, seen: false } };
   armLog();
   window.__mock.settled = true;
   window.__sk.handleRunEvent({ type: "run_done", session_id: SID });

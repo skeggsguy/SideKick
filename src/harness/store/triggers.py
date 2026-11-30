@@ -19,7 +19,9 @@ class Trigger:
     id: str
     kind: str  # cron | watch
     spec: str  # cron expression, or watcher name
-    playbook: str  # playbook name, or inline prompt for one-off reminders
+    playbook: str  # playbook name, or inline prompt for one-off reminders. INLINE = the ONLY copy (no history;
+    # backups restore the whole db): replace the full row diffed against a saved read — the anchor-unique
+    # builder is filed (BK-012), not built
     channel: str
     autonomy: str
     enabled: bool

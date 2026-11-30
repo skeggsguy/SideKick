@@ -177,6 +177,7 @@ class GatedAgent:
 @pytest.fixture
 async def gw(db):
     return Gateway(
+        chat_effort="high",
         sessions=SessionStore(db),
         runs=RunStore(db),
         approval_store=ApprovalStore(db),

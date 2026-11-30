@@ -79,6 +79,7 @@ async def main() -> None:
     db = await Database.open(tmp / "probe.db")
     broadcaster = RunBroadcaster()
     gw = Gateway(
+        chat_effort="high",
         sessions=SessionStore(db),
         runs=RunStore(db),
         approval_store=ApprovalStore(db),

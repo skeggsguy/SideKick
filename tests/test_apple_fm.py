@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import apple_fm_sdk as fm_sdk
 import pytest
 
 from harness.providers import apple_fm
@@ -36,9 +37,10 @@ class FakeSession:
         self.instructions = instructions
         self.model = model
 
-    async def respond(self, prompt, *, generating=None):
+    async def respond(self, prompt, *, generating=None, options=None):
         self.sdk.calls.append(
-            {"prompt": prompt, "generating": generating, "instructions": self.instructions}
+            {"prompt": prompt, "generating": generating, "instructions": self.instructions,
+             "options": options}
         )
         if self.sdk.outcomes is not None:
             # scripted per-call outcome; pop() on an empty list makes an
@@ -53,6 +55,9 @@ class FakeSession:
 
 
 class FakeSDK:
+    # The REAL options class: a typo'd field name fails here like on-device.
+    GenerationOptions = fm_sdk.GenerationOptions
+
     def __init__(self, *, available=True, reason=None, reply=None, error=None,
                  outcomes=None):
         self.available = available
@@ -87,7 +92,6 @@ class FakeSDK:
 def sdk(monkeypatch):
     fake = FakeSDK()
     monkeypatch.setattr(apple_fm, "fm", fake)
-    monkeypatch.delenv("HARNESS_APPLE_FM", raising=False)
     return fake
 
 
@@ -130,14 +134,15 @@ async def test_chat_overflow_raises_before_responding(sdk, monkeypatch):
     assert sdk.calls == []
 
 
-async def test_env_off_disables_everything(sdk, monkeypatch):
+async def test_retired_env_switch_is_ignored(sdk, monkeypatch):
+    """HARNESS_APPLE_FM is retired (2026-11-24): HARNESS_UTILITY picks the
+    backend in composition.utility_provider; the provider no longer reads it."""
     monkeypatch.setattr(apple_fm, "_probe_note_printed", True)
     monkeypatch.setenv("HARNESS_APPLE_FM", "off")
+    sdk.reply = SimpleNamespace(label="urgent")
     p = provider()
-    assert await p.classify("mail", ["urgent"], "triage") is None
-    assert "HARNESS_APPLE_FM=off" in p.last_error
-    with pytest.raises(AppleFMUnavailableError):
-        await p.chat("sys", [Message(role="user", text="hi")], [])
+    assert await p.classify("mail", ["urgent"], "triage") == "urgent"
+    assert p.last_error is None
 
 
 # -- classify (local contract) --------------------------------------------------
@@ -303,6 +308,7 @@ async def test_extract_returns_clean_payload_from_the_generated_object(
                 category="preference",
                 source="user",
                 horizon="lasting",
+                scope="global",
                 supersedes="7",  # a str is not an id -> None
             )
         ],
@@ -315,6 +321,7 @@ async def test_extract_returns_clean_payload_from_the_generated_object(
                 "category": "preference",
                 "source": "user",
                 "horizon": "lasting",
+                "scope": "global",
                 "supersedes": None,
             }
         ],
@@ -323,6 +330,10 @@ async def test_extract_returns_clean_payload_from_the_generated_object(
     assert sdk.calls[0]["instructions"] == "instr"
     assert sdk.calls[0]["prompt"] == "transcript"
     assert sdk.calls[0]["generating"] is apple_fm._extraction_cls
+    # The pre-check's RESPONSE_RESERVE is ENFORCED as the reply's hard cap
+    # (2026-11-21): a runaway facts list can no longer grow past the reserve
+    # and blow the session's context mid-generation (the 2026-11-20 stall).
+    assert sdk.calls[0]["options"].maximum_response_tokens == apple_fm.RESPONSE_RESERVE
 
 
 async def test_extract_empty_turn(sdk, fresh_class):
@@ -334,8 +345,10 @@ async def test_extract_schema_is_a_fact_list_in_sync_with_categories(
     fresh_class,
 ):
     """The generable must be a LIST of nested Fact objects (the supported
-    shape, verified on-device) whose enums cannot drift from the store."""
+    shape, verified on-device) whose enums cannot drift from the store or
+    server_utility's JSON schema."""
     from harness.memory.store import CATEGORIES
+    from harness.providers.server_utility import extraction_schema
 
     gen = apple_fm._extraction_generable()
     assert apple_fm._extraction_generable() is gen  # built once
@@ -345,6 +358,9 @@ async def test_extract_schema_is_a_fact_list_in_sync_with_categories(
     assert fact.category.anyOf == list(CATEGORIES)
     assert fact.source.anyOf == ["user", "observed"]
     assert fact.horizon.anyOf == ["days", "months", "lasting"]
+    assert fact.scope.anyOf == ["global", "topic"]
+    server_props = extraction_schema()["properties"]["facts"]["items"]["properties"]
+    assert set(fact.__annotations__) == set(server_props)
 
 
 async def test_extract_error_degrades_to_none_with_last_error(sdk, fresh_class):

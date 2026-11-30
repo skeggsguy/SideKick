@@ -2,8 +2,9 @@
 
    Security invariant (applies to every module): untrusted content (tool args,
    tool results, model output, session titles, memory) reaches the DOM ONLY via
-   textContent or sanitized markdown (renderMd = marked → DOMPurify). Never
-   assign innerHTML from such content directly. */
+   textContent or sanitized markdown (renderMd = marked → DOMPurify, then the
+   wrap splices — static literals over DOMPurify's own output, never over
+   untrusted text). Never assign innerHTML from such content directly. */
 
 export const $ = (sel, root = document) => root.querySelector(sel);
 
@@ -58,24 +59,56 @@ export function el(tag, cls, text) {
 // CSP half is pinned (test_gateway); this FORBID list has NO pin — re-check by hand.
 const _NO_FETCH_TAGS = ["img", "picture", "source", "video", "audio", "svg", "math"];
 const _NO_FETCH_ATTR = ["srcset", "poster", "background", "ping"];
+
+// The Copy button's resting glyph: two overlapping rounded-square outlines
+// (the copy mark), stroke-only so it reads on any theme. Static trusted
+// markup — spliced AFTER DOMPurify, never model text. End tags are EXPLICIT
+// (`<rect …></rect>`, never `<rect …/>`): the fragment serializer emits
+// `<rect …></rect>`, and stream_md's 3g golden needs renderMd's raw string
+// to survive an innerHTML round-trip byte-identically (measured: the
+// self-closing form reddens it).
+const _COPY_ICON =
+  '<svg class="md-copy-i" viewBox="0 0 24 24" fill="none" stroke="currentColor"' +
+  ' stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+  '<rect x="9" y="9" width="12" height="12" rx="2"></rect>' +
+  '<path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>';
+
 export function renderMd(text) {
   if (window.marked && window.DOMPurify) {
     try {
-      const html = DOMPurify.sanitize(
+      let html = DOMPurify.sanitize(
         marked.parse(text || "", { breaks: true, gfm: true }),
         { FORBID_TAGS: _NO_FETCH_TAGS, FORBID_ATTR: _NO_FETCH_ATTR },
       );
+      // BOTH wraps run over DOMPurify's output only — the inserted markup is a
+      // static literal. DOMPurify parses to a DOM and returns serialized
+      // innerHTML, which escapes < in text nodes AND in attribute values, so a
+      // <table …> or <pre …> matched here is always a real (already-sanitized)
+      // element — a marked table or fenced block, or a raw-HTML <table>/<pre>
+      // (deliberately wrapped too). A literal "&lt;table&gt;" or "&lt;pre&gt;"
+      // in the text reaches us escaped and never matches. The ORDER is pinned:
+      // the table replace stays the FIRST html.replace in this function — the
+      // table pin reads the first match.
       // Wide tables scroll via a wrapper div (see .md-table-wrap in chat.css):
-      // display:block on the table itself destroys cell alignment. The wrap is
-      // the LAST step, over DOMPurify's output only — the inserted markup is a
-      // static literal, and marked escapes < inside raw-HTML attribute values
-      // while text nodes serialize with < escaped, so a <table …> here is
-      // always a real (already-sanitized) element: a code block or a literal
-      // "&lt;table&gt;" reaches us escaped, never as this pattern.
-      // [^>]* also catches raw-HTML tables that carry attributes; GFM's own
-      // tables never do (alignment rides the th/td).
-      return html.replace(/<table[^>]*>[\s\S]*?<\/table>/g,
+      // display:block on the table itself destroys cell alignment. [^>]* also
+      // catches raw-HTML tables that carry attributes; GFM's own tables never
+      // do (alignment rides the th/td).
+      html = html.replace(/<table[^>]*>[\s\S]*?<\/table>/g,
         (m) => `<div class="md-table-wrap">${m}</div>`);
+      // Every code block gets a Copy button (BK-056, styled in copybar.css):
+      // the button sits beside the <pre> inside the wrap, so the pre's
+      // horizontal scroll never carries it away. The button is ICON-ONLY
+      // (2026-11-21, the user: the "Copy" text chip was awkwardly large on
+      // the phone — "half the size ish, a square outline"): a 32px chip
+      // holding _COPY_ICON, the glyph aria-hidden like any decorative icon,
+      // with the button carrying the accessible name. The ack swaps the
+      // GLYPH (codecopy.js), never the chip or the button, so neither box
+      // can grow over the code. The non-greedy match is safe
+      // because DOMPurify serializes balanced markup — a "&lt;/pre&gt;" in
+      // text or in an attribute value cannot close a block (measured:
+      // scratch/plans/bk-056-notes.md).
+      return html.replace(/<pre[^>]*>[\s\S]*?<\/pre>/g,
+        (m) => `<div class="md-code-wrap"><button type="button" class="md-copy" aria-label="Copy code"><span class="md-copy-chip">${_COPY_ICON}</span></button>${m}</div>`);
     } catch (_) { /* fall through to plain text */ }
   }
   return esc(text || "");

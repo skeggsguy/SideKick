@@ -52,8 +52,8 @@ class LLMProvider(ABC):
         ``on_text_delta`` — and, for models with extended thinking, thinking
         summary deltas to ``on_thinking_delta`` with ``on_thinking_done`` at
         each thinking-block boundary, and ``on_tool_start(name)`` the moment a
-        tool_use block begins (the live row's "Preparing …", BK-041 G3) — as they arrive. ``effort`` (off | low |
-        medium | xhigh) overrides the provider's default for this call only."""
+        tool_use block begins (the live row's "Preparing …", BK-041 G3) — as they arrive. ``effort`` (low |
+        medium | high) overrides the provider's default for this call only."""
         ...
 
     def cost_usd(self, usage: Usage) -> float | None:

@@ -1,7 +1,9 @@
 """Ollama client — DORMANT since 2026-10-02, kept for two things: the
-Classifier/LocalUtility contracts that providers/apple_fm.py implements
-(triage, prediction, titles, extraction now ride the on-device Apple FM), and
-memory embeddings, the one job Ollama is still the way to get locally.
+Classifier/LocalUtility contracts the utility backends implement (triage,
+prediction, titles, extraction ride providers/server_utility.py — the llama
+server's utility lane — or, with HARNESS_UTILITY=apple, providers/apple_fm.py;
+local_lane.utility_provider picks), and memory embeddings, the one job Ollama
+is still the way to get locally.
 
 There is no cloud utility tier to degrade to anymore; Classifier raises when
 the local tier fails, and each caller degrades on its own terms (triage →
@@ -23,8 +25,8 @@ DEFAULT_TRIAGE_MODEL = "qwen3:4b"
 
 
 class LocalUtility(Protocol):
-    """The narrow local-model contract (classify / title) that OllamaProvider
-    and AppleFMProvider both satisfy: a None result means unavailable or
+    """The narrow local-model contract (classify / title) that OllamaProvider,
+    ServerUtility and AppleFMProvider all satisfy: a None result means unavailable or
     unusable (last_error explains), never an exception."""
 
     last_error: str | None

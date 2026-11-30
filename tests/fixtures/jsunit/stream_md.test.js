@@ -287,7 +287,11 @@ test("stream_md: the finalized bubble is byte-identical to renderMd(raw) (3g gol
     const want = freshHTML(raw);
     check(`${name}: streamed + final == innerHTML = renderMd(raw)`, md.innerHTML === want,
       md.innerHTML === want ? "" : `lengths ${md.innerHTML.length} vs ${want.length}`);
-    check(`${name}: streamed + final == the renderMd(raw) string`, md.innerHTML === renderMd(raw));
+    check(`${name}: streamed + final == the renderMd(raw) string`, md.innerHTML === renderMd(raw),
+      "renderMd's raw string must survive an innerHTML round-trip byte-identically: the fragment " +
+      "serializer emits <rect …></rect> for empty SVG elements, so self-closing glyph markup " +
+      "(<rect …/>) in a splice literal reddens ONLY this check — write glyph literals with explicit " +
+      "end tags (dom.js _COPY_ICON trap, 2026-11-21)");
     const replay = bubble();
     streamRender(replay, raw, true); // history replay: an empty bubble, finalized directly
     check(`${name}: history replay (empty bubble) == renderMd(raw)`, replay.innerHTML === want);
