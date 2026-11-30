@@ -127,7 +127,7 @@ there, Sidekick says so.
 
 | Job | What I use | What else works | Recommendation |
 |---|---|---|---|
-| **The main agent** (chat, background runs) and compaction | Inkling 2 Mini (the default local model; `HARNESS_LOCAL_MODEL` selects it), local on llama.cpp | Any server that speaks Anthropic's `/v1/messages`, named by `HARNESS_LOCAL_URL` | A 64 GB Mac mini: Inkling 2 Mini (UD Q8_K_XL) at `-np 4` (3 chat slots + the utility lane) answers chat + tool work; earlier models like Qwen3.8-Flash-Next ([Flash-Next SSD](https://github.com/skeggsguy/Flash-next-ssd)) are also mapped in `src/harness/providers/effort.json` |
+| **The main agent** (chat, background runs) and compaction | Inkling 2 Mini (the default local model; `HARNESS_LOCAL_MODEL` selects it), local on llama.cpp | Any server that speaks Anthropic's `/v1/messages`, named by `HARNESS_LOCAL_URL` | A 64 GB Mac mini: Inkling 2 Mini (UD Q8_K_XL) at `-np 4` (3 chat slots + the utility lane) answers chat + tool work; model effort mappings live in `src/harness/providers/effort.json` |
 | **The helpers:** email triage, chat titles, approval prediction, memory extraction | The same local model, on the server's utility lane: its own slot, so helpers never queue behind a chat | Apple's on-device Foundation Model (macOS 26+), with `HARNESS_UTILITY=apple` | The utility lane: enough context for long turns, and every call stays on your Mac |
 | **Memory search** | Ollama with `nomic-embed-text` | Nothing: recall falls back to keywords | Ollama, if you have it |
 | **The hard turns** | Claude Sonnet 5, picked per message | None | **Recommended:** add `ANTHROPIC_API_KEY` and a "Sonnet" choice appears in the chat's model picker |
@@ -171,9 +171,7 @@ uv sync
 ```
 
 **2. Start a local model.** Any server with an Anthropic-style `/v1/messages` endpoint works — e.g.
-llama.cpp serving Inkling 2 Mini on `http://127.0.0.1:8080` (or
-[Flash-Next SSD](https://github.com/skeggsguy/Flash-next-ssd#quick-start) if you prefer
-Qwen3.8-Flash-Next).
+llama.cpp serving Inkling 2 Mini on `http://127.0.0.1:8080`.
 
 **3. Your settings**
 
@@ -281,9 +279,7 @@ the most useful thing here.
 
 ## Credits
 
-- Inkling 2 Mini and Unsloth's llama.cpp builds for the current local setup, plus the Qwen team for
-  Qwen3.8-Flash-Next and [Flash-Next SSD](https://github.com/skeggsguy/Flash-next-ssd) (the earlier
-  local setup, with everyone credited there).
+- Inkling 2 Mini and Unsloth's llama.cpp builds for the local model server.
 - Apple's [Foundation Models](https://developer.apple.com/documentation/foundationmodels) for the
   on-device helper option.
 - [Claude](https://www.anthropic.com/claude) for the opt-in cloud turns, and Claude Code for building
